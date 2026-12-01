@@ -75,6 +75,23 @@ const cancelCall = (proposalId: string) => cancel({
   data: { proposalId, action: "cancel" }, auth: { uid: BUYER_A, token: {} },
 });
 
+const CLOSED_TRANSACTION = "Transaction is invalid or closed";
+
+// The emulator can close one side of a contested transaction with gRPC code 3.
+// Keep both helpers narrow: any other error must not turn a broken race green.
+function expectClosedEmulatorTransactionOnAccept(result: PromiseRejectedResult) {
+  // acceptExchangeProposal has no outer try/catch: the raw Firestore error surfaces.
+  expect(result.reason).toMatchObject({ code: 3 });
+  expect(String(result.reason?.message)).toContain(CLOSED_TRANSACTION);
+}
+
+function expectClosedEmulatorTransactionOnCreate(result: PromiseRejectedResult) {
+  // createExchangeProposal wraps every non-HttpsError into
+  // HttpsError("internal", ..., { originalError: String(error) }).
+  expect(result.reason).toMatchObject({ code: "internal" });
+  expect(String(result.reason?.details?.originalError)).toContain(CLOSED_TRANSACTION);
+}
+
 describe("proposal accept concurrency — Firestore emulator", () => {
   test("two simultaneous acceptances have one winner and release the rival hold", async () => {
     await seed("two-accepts");
@@ -94,21 +111,95 @@ describe("proposal accept concurrency — Firestore emulator", () => {
     }
   });
 
-  test("create racing accept is either included in cancellation or commits afterward", async () => {
+  test("create racing accept either commits safely or leaves the rejected side untouched", async () => {
     await seed("create-vs-accept");
     const first = await createCall(BUYER_A);
-    const results = await Promise.allSettled([acceptCall(first.proposalId), createCall(BUYER_B)]);
-    expect(results.every((result) => result.status === "fulfilled")).toBe(true);
-    const second = (results[1] as PromiseFulfilledResult<{ proposalId: string }>).value;
+    const [acceptResult, createResult] = await Promise.allSettled([
+      acceptCall(first.proposalId), createCall(BUYER_B),
+    ]);
+    expect(acceptResult.status === "fulfilled" || createResult.status === "fulfilled").toBe(true);
+
     const accepted = (await db.collection("exchange_proposals").doc(first.proposalId).get()).data()!;
-    const rival = (await db.collection("exchange_proposals").doc(second.proposalId).get()).data()!;
+    const buyerAWallet = (await db.collection("wallets").doc(BUYER_A).get()).data()!;
+    const buyerBWallet = (await db.collection("wallets").doc(BUYER_B).get()).data()!;
+    const sellerWallet = (await db.collection("wallets").doc(SELLER).get()).data()!;
+    const sellerLot = (await db.collection("pharmacy_inventory").doc(LOT).get()).data()!;
+    const deliveries = await db.collection("deliveries").where("proposalId", "==", first.proposalId).get();
+    const buyerBProposals = await db.collection("exchange_proposals")
+      .where("fromPharmacyId", "==", BUYER_B).get();
+    const buyerALedger = await db.collection("ledger").where("proposalId", "==", first.proposalId).get();
+    const buyerBLedger = await db.collection("ledger").where("userId", "==", BUYER_B).get();
+
+    if (acceptResult.status === "rejected") {
+      expectClosedEmulatorTransactionOnAccept(acceptResult);
+      expect(createResult.status).toBe("fulfilled");
+      const second = (createResult as PromiseFulfilledResult<{ proposalId: string }>).value;
+      const rival = (await db.collection("exchange_proposals").doc(second.proposalId).get()).data()!;
+      expect(accepted.status).toBe("pending");
+      expect(accepted.deliveryId).toBeUndefined();
+      expect(rival.status).toBe("pending");
+      expect(rival.deliveryId).toBeUndefined();
+      expect(buyerBProposals.size).toBe(1);
+      expect(buyerAWallet).toMatchObject({ available: 99000, held: 1000, deducted: 0 });
+      expect(buyerBWallet).toMatchObject({ available: 99000, held: 1000, deducted: 0 });
+      expect(sellerWallet).toMatchObject({ available: 100000, held: 0, deducted: 0 });
+      expect(sellerLot).toMatchObject({ availableQuantity: 50, reservedQuantity: 0 });
+      expect(deliveries.size).toBe(0);
+      expect(buyerALedger.docs.map((entry) => entry.data().type))
+        .toEqual(["proposal_wallet_hold_created"]);
+      expect(buyerBLedger.docs.map((entry) => entry.data().type))
+        .toEqual(["proposal_wallet_hold_created"]);
+
+      // The seller must be able to retry: the second accept wins and cancels
+      // the rival that was created while the first attempt was closed.
+      await acceptCall(first.proposalId);
+      const retried = (await db.collection("exchange_proposals").doc(first.proposalId).get()).data()!;
+      const rivalAfter = (await db.collection("exchange_proposals").doc(second.proposalId).get()).data()!;
+      const retryDeliveries = await db.collection("deliveries")
+        .where("proposalId", "==", first.proposalId).get();
+      const buyerBLedgerAfter = await db.collection("ledger").where("userId", "==", BUYER_B).get();
+      expect(retried.status).toBe("accepted");
+      expect(retryDeliveries.size).toBe(1);
+      expect(retried.deliveryId).toBe(retryDeliveries.docs[0].id);
+      expect(rivalAfter.status).toBe("cancelled");
+      expect((await db.collection("wallets").doc(BUYER_A).get()).data())
+        .toMatchObject({ available: 99000, held: 0, deducted: 1000 });
+      expect((await db.collection("wallets").doc(BUYER_B).get()).data())
+        .toMatchObject({ available: 100000, held: 0, deducted: 0 });
+      expect(buyerBLedgerAfter.docs.map((entry) => entry.data().type).sort())
+        .toEqual(["proposal_wallet_hold_created", "proposal_wallet_hold_released"]);
+      return;
+    }
+
     expect(accepted.status).toBe("accepted");
+    expect(deliveries.size).toBe(1);
+    expect(accepted.deliveryId).toBe(deliveries.docs[0].id);
+    expect(buyerAWallet).toMatchObject({ available: 99000, held: 0, deducted: 1000 });
+    expect(buyerALedger.docs.map((entry) => entry.data().type).sort())
+      .toEqual(["proposal_wallet_hold_committed", "proposal_wallet_hold_created"]);
+    expect(sellerWallet).toMatchObject({ available: 100000, held: 0, deducted: 0 });
+    if (createResult.status === "rejected") {
+      expectClosedEmulatorTransactionOnCreate(createResult);
+      expect(buyerBProposals.size).toBe(0);
+      expect(buyerBWallet).toMatchObject({ available: 100000, held: 0, deducted: 0 });
+      expect(buyerBLedger.size).toBe(0);
+      return;
+    }
+
+    const second = createResult.value;
+    expect(buyerBProposals.size).toBe(1);
+    const rival = (await db.collection("exchange_proposals").doc(second.proposalId).get()).data()!;
     expect(["cancelled", "pending"]).toContain(rival.status);
+    expect(buyerBLedger.docs.map((entry) => entry.data().type).sort()).toEqual(
+      rival.status === "pending" ? ["proposal_wallet_hold_created"] :
+        ["proposal_wallet_hold_created", "proposal_wallet_hold_released"]
+    );
     if (rival.status === "pending") {
       expect(rival.createdAt.toMillis()).toBeGreaterThanOrEqual(accepted.acceptedAt.toMillis());
     }
-    const buyerWallet = (await db.collection("wallets").doc(BUYER_B).get()).data()!;
-    expect(buyerWallet.held).toBe(rival.status === "pending" ? 1000 : 0);
+    expect(buyerBWallet).toMatchObject(rival.status === "pending"
+      ? { available: 99000, held: 1000, deducted: 0 }
+      : { available: 100000, held: 0, deducted: 0 });
   });
 
   test("cancel racing accept has exactly one winner, one wallet transition and no orphan delivery", async () => {
