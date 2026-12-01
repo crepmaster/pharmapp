@@ -24,8 +24,9 @@ import * as logger from "firebase-functions/logger";
 import { citySlug } from "./cityUtils.js";
 import { assertLicenseAllowsMarketplace } from "./lib/licenseGate.js";
 import { resolveCourierFee } from "./lib/exchangePipeline.js";
-import { majorToWalletUnits } from "./lib/moneyUnits.js";
+import { fromMinor, majorToWalletUnits, resolveDecimals, toMinor } from "./lib/moneyUnits.js";
 import { assertMatchesSnapshot } from "./lib/tradeCurrencyGuard.js";
+import { planCompetingProposalReleases, MAX_COMPETING_PROPOSALS } from "./lib/competingProposalReleases.js";
 
 const db = getFirestore();
 
@@ -160,6 +161,48 @@ export const acceptExchangeProposal = onCall<AcceptProposalData>(
 
       const inventoryData = inventorySnapshot.data();
 
+      // For a physical two-leg exchange, commit the owner's lot as well as
+      // the proposer's lot (already held when the proposal was created).
+      // Without this hold, another accepted proposal can consume the owner's
+      // stock while the first lot is travelling.
+      const isPhysicalExchange = proposal.details?.type === "exchange";
+      const ownerQuantity = Number(proposal.details?.quantity ?? 0);
+      const returnQuantity = Number(proposal.reservations?.inventoryReserved ?? 0);
+      if (isPhysicalExchange) {
+        const ownerAvailable = Number(inventoryData?.availableQuantity ?? 0);
+        const ownerReserved = Number(inventoryData?.reservedQuantity ?? 0);
+        if (
+          !Number.isSafeInteger(ownerQuantity) || ownerQuantity <= 0 ||
+          !Number.isSafeInteger(returnQuantity) || returnQuantity <= 0 ||
+          !Number.isSafeInteger(ownerAvailable) || ownerAvailable < ownerQuantity ||
+          !Number.isSafeInteger(ownerReserved) || ownerReserved < 0 ||
+          inventoryData?.pharmacyId !== proposal.toPharmacyId ||
+          !proposal.details?.exchangeInventoryItemId ||
+          !proposal.details?.exchangeInventorySnapshot
+        ) {
+          throw new HttpsError(
+            "failed-precondition",
+            "Both exchange lots must be valid and available before acceptance."
+          );
+        }
+        const returnRef = db.collection("pharmacy_inventory")
+          .doc(proposal.details.exchangeInventoryItemId);
+        const returnSnap = await transaction.get(returnRef);
+        const returnData = returnSnap.data();
+        const expectedLot = proposal.details.exchangeInventorySnapshot.lotNumber || "";
+        const currentLot = returnData?.batch?.lotNumber || returnData?.batchNumber || "";
+        if (!returnSnap.exists ||
+            returnData?.pharmacyId !== proposal.fromPharmacyId ||
+            returnData?.medicineId !== proposal.details.exchangeInventorySnapshot.medicineId ||
+            currentLot !== expectedLot ||
+            Number(returnData?.reservedQuantity ?? 0) < returnQuantity) {
+          throw new HttpsError(
+            "failed-precondition",
+            "The offered return lot no longer matches its reservation."
+          );
+        }
+      }
+
       // Read pharmacy documents to get location and contact info
       const fromPharmacyRef = db
         .collection("pharmacies")
@@ -240,12 +283,113 @@ export const acceptExchangeProposal = onCall<AcceptProposalData>(
           ? systemConfigSnapshot.data()
           : undefined,
       });
+      if (isPhysicalExchange &&
+          (typeof courierFee !== "number" || !Number.isFinite(courierFee) || courierFee <= 0)) {
+        throw new HttpsError(
+          "failed-precondition",
+          "An exchange courier fee must be configured for this city."
+        );
+      }
+
+      // Acceptance closes every other proposal already pending for this lot
+      // in this transaction snapshot. Later new proposals remain possible.
+      // Firestore can merge automatic single-field
+      // indexes for these two equality filters, so no new index build gates
+      // the staging rollout.
+      const competingQuery = db.collection("exchange_proposals")
+        .where("inventoryItemId", "==", proposal.inventoryItemId)
+        .where("status", "==", "pending")
+        .limit(MAX_COMPETING_PROPOSALS + 2);
+      const competingSnapshot = await transaction.get(competingQuery);
+      const releasePlan = planCompetingProposalReleases(
+        competingSnapshot.docs.map((doc) => ({ id: doc.id, data: doc.data() })),
+        proposalId,
+        proposal.inventoryItemId,
+        userId
+      );
+      if (!competingSnapshot.docs.some((doc) => doc.id === proposalId)) {
+        throw new HttpsError("failed-precondition", "Pending proposal inventory is inconsistent; acceptance was not applied.");
+      }
+      // Releasing an old hold is compensation, not a new cross-currency
+      // trade. The accepted proposal still has the strict currency guard;
+      // legacy rivals may lack a snapshot or have since drifted.
+      const loserWalletCurrencies = new Map<string, string | null>();
+      const loserInventorySnapshots = new Map<string, FirebaseFirestore.DocumentSnapshot>();
+      for (const [id, units] of releasePlan.walletUnits) {
+        const snap = await transaction.get(db.collection("wallets").doc(id));
+        if (!snap.exists || !Number.isFinite(snap.data()?.held) || snap.data()!.held < units) {
+          throw new HttpsError("failed-precondition", "A competing wallet hold cannot be released safely.");
+        }
+        const currency = snap.data()?.currency;
+        loserWalletCurrencies.set(id, typeof currency === "string" && currency ? currency : null);
+      }
+      for (const [id, units] of releasePlan.inventoryUnits) {
+        const snap = await transaction.get(db.collection("pharmacy_inventory").doc(id));
+        if (!snap.exists || !Number.isSafeInteger(snap.data()?.reservedQuantity) ||
+            snap.data()!.reservedQuantity < units) {
+          throw new HttpsError("failed-precondition", "A competing return-lot hold cannot be released safely.");
+        }
+        loserInventorySnapshots.set(id, snap);
+      }
+      for (const loser of releasePlan.proposals) {
+        const data = loser.data;
+        const details = data.details as Record<string, unknown>;
+        if (details.type === "exchange") {
+          const heldLot = loserInventorySnapshots.get(details.exchangeInventoryItemId as string);
+          if (heldLot?.data()?.pharmacyId !== data.fromPharmacyId) {
+            throw new HttpsError("failed-precondition", "A competing return lot has changed owner.");
+          }
+        }
+      }
+      if (isPhysicalExchange) {
+        const sharedReturnLotId = proposal.details.exchangeInventoryItemId as string;
+        const otherHeld = releasePlan.inventoryUnits.get(sharedReturnLotId) ?? 0;
+        const returnLotSnapshot = loserInventorySnapshots.get(sharedReturnLotId);
+        if (otherHeld > 0 &&
+            (!returnLotSnapshot ||
+             Number(returnLotSnapshot.data()?.reservedQuantity) < returnQuantity + otherHeld)) {
+          throw new HttpsError("failed-precondition", "Shared return-lot reservations cannot be released safely.");
+        }
+      }
       logger.info("acceptExchangeProposal: resolved courier fee", {
         proposalType,
         deliveryCountry,
         deliveryCity,
         courierFee,
       });
+
+      let exchangeFeeBuyer = 0;
+      let exchangeFeeSeller = 0;
+      if (isPhysicalExchange && courierFee > 0) {
+        const decimals = resolveDecimals(
+          resolvedDeliveryCurrency,
+          systemConfigSnapshot.data()?.currencies?.[resolvedDeliveryCurrency],
+          (reason) => logger.warn(`acceptExchangeProposal: ${reason}`)
+        );
+        const feeMinor = toMinor(courierFee, decimals);
+        if (fromMinor(feeMinor, decimals) !== courierFee) {
+          throw new HttpsError("failed-precondition", "Courier fee precision is invalid for currency.");
+        }
+        exchangeFeeBuyer = fromMinor(Math.floor(feeMinor / 2), decimals);
+        exchangeFeeSeller = fromMinor(feeMinor - Math.floor(feeMinor / 2), decimals);
+        // Closing a competing purchase by the same party releases its held
+        // funds in this very transaction; those funds can cover this fee.
+        const buyerAvailable = Number(fromWalletSnapshot.data()?.available ?? 0) +
+          (releasePlan.walletUnits.get(proposal.fromPharmacyId) ?? 0);
+        const sellerAvailable = Number(toWalletSnapshot.data()?.available ?? 0) +
+          (releasePlan.walletUnits.get(proposal.toPharmacyId) ?? 0);
+        if (
+          !Number.isFinite(buyerAvailable) ||
+          buyerAvailable < majorToWalletUnits(exchangeFeeBuyer, "pharmacy") ||
+          !Number.isFinite(sellerAvailable) ||
+          sellerAvailable < majorToWalletUnits(exchangeFeeSeller, "pharmacy")
+        ) {
+          throw new HttpsError(
+            "failed-precondition",
+            "Both pharmacies need enough wallet balance to reserve courier fees."
+          );
+        }
+      }
 
       // `resolvedDeliveryCurrency` is the snapshot-confirmed authoritative
       // currency (from the revalidation above) — no XAF fallback, never the
@@ -304,6 +448,37 @@ export const acceptExchangeProposal = onCall<AcceptProposalData>(
         if (!resolvedMedicineName) resolvedMedicineName = "Unknown Medicine";
       }
 
+      // Fold every wallet/lot delta into one write per document. Several
+      // competing proposals may reserve the same buyer wallet or return lot.
+      const walletChanges = new Map<string, { available: number; held: number; deducted: number }>();
+      const inventoryChanges = new Map<string, { available: number; reserved: number }>();
+      const walletDelta = (id: string, available: number, held: number, deducted = 0) => {
+        const change = walletChanges.get(id) ?? { available: 0, held: 0, deducted: 0 };
+        change.available += available;
+        change.held += held;
+        change.deducted += deducted;
+        walletChanges.set(id, change);
+      };
+      const inventoryDelta = (id: string, available: number, reserved: number) => {
+        const change = inventoryChanges.get(id) ?? { available: 0, reserved: 0 };
+        change.available += available;
+        change.reserved += reserved;
+        inventoryChanges.set(id, change);
+      };
+      for (const [id, units] of releasePlan.walletUnits) walletDelta(id, units, -units);
+      for (const [id, units] of releasePlan.inventoryUnits) inventoryDelta(id, units, -units);
+
+      if (proposal.details?.type === "purchase") {
+        const acceptedHold = Number(proposal.reservations?.walletReserved);
+        const totalHeld = majorToWalletUnits(acceptedHold, "pharmacy") +
+          (releasePlan.walletUnits.get(proposal.fromPharmacyId) ?? 0);
+        if (!Number.isSafeInteger(totalHeld) || totalHeld <= 0 ||
+            !Number.isFinite(fromWalletSnapshot.data()?.held) ||
+            fromWalletSnapshot.data()!.held < totalHeld) {
+          throw new HttpsError("failed-precondition", "Buyer wallet holds cannot be committed and released safely.");
+        }
+      }
+
       // ===== PHASE 4: UPDATE WALLET BALANCE (held → deducted) =====
 
       // Only for purchase proposals (exchange proposals don't involve money transfer)
@@ -320,11 +495,7 @@ export const acceptExchangeProposal = onCall<AcceptProposalData>(
           proposal.reservations.walletReserved,
           "pharmacy"
         );
-        transaction.update(walletRef, {
-          held: FieldValue.increment(-reservedWalletUnits),
-          deducted: FieldValue.increment(reservedWalletUnits),
-          updatedAt: FieldValue.serverTimestamp(),
-        });
+        walletDelta(walletRef.id, 0, -reservedWalletUnits, reservedWalletUnits);
 
         logger.info(
           `acceptExchangeProposal: Moved ${proposal.reservations.walletReserved} ${resolvedDeliveryCurrency} from held → deducted`,
@@ -357,7 +528,7 @@ export const acceptExchangeProposal = onCall<AcceptProposalData>(
       // Same for both purchase and exchange:
       //   - pickup is always at the inventory owner (proposal.toPharmacyId)
       //   - dropoff is always at the proposer (proposal.fromPharmacyId)
-      // For exchange, the return movement A->B is a back-office stock transfer, not a courier trip
+      // For exchange, the reciprocal lot follows the return segment.
       const pickupPharmacy = toPharmacy;
       const pickupId = proposal.toPharmacyId;
       const dropoffPharmacy = fromPharmacy;
@@ -437,8 +608,122 @@ export const acceptExchangeProposal = onCall<AcceptProposalData>(
         qrCodeDelivery: `${deliveryRef.id}-delivery`, // QR code for delivery verification
         photoProofUrl: null, // Photo of delivered items
         deliveryNotes: notes || "",
+        ...(isPhysicalExchange ? {
+          stockTransit: {
+            version: 1,
+            outbound: {
+              sourceInventoryId: proposal.inventoryItemId,
+              fromPharmacyId: pickupId,
+              toPharmacyId: dropoffId,
+              medicineId: inventoryData?.medicineId || "",
+              medicineName: resolvedMedicineName,
+              dosage: resolvedDosage,
+              form: resolvedForm,
+              packaging: inventoryData?.packaging || "",
+              quantity: ownerQuantity,
+              lotNumber: inventoryData?.batch?.lotNumber || inventoryData?.batchNumber || "",
+              expirationDate: inventoryData?.batch?.expirationDate || null,
+              state: "reserved",
+            },
+            return: {
+              sourceInventoryId: proposal.details.exchangeInventoryItemId,
+              fromPharmacyId: dropoffId,
+              toPharmacyId: pickupId,
+              medicineId: proposal.details.exchangeInventorySnapshot.medicineId || "",
+              medicineName: proposal.details.exchangeInventorySnapshot.medicineName || "",
+              dosage: proposal.details.exchangeInventorySnapshot.dosage || "",
+              form: proposal.details.exchangeInventorySnapshot.form || "",
+              packaging: proposal.details.exchangeInventorySnapshot.packaging || "",
+              quantity: returnQuantity,
+              lotNumber: proposal.details.exchangeInventorySnapshot.lotNumber || "",
+              expirationDate: proposal.details.exchangeInventorySnapshot.expirationDate || null,
+              state: "reserved",
+            },
+          },
+        } : {}),
       };
 
+      if (isPhysicalExchange) {
+        inventoryDelta(inventoryRef.id, -ownerQuantity, ownerQuantity);
+        if (exchangeFeeBuyer > 0) {
+          const units = majorToWalletUnits(exchangeFeeBuyer, "pharmacy");
+          walletDelta(proposal.fromPharmacyId, -units, units);
+          transaction.set(db.collection("ledger").doc(), {
+            type: "courier_fee_hold_created",
+            proposalId,
+            deliveryId: deliveryRef.id,
+            userId: proposal.fromPharmacyId,
+            amount: exchangeFeeBuyer,
+            currency: resolvedDeliveryCurrency,
+            from: "available",
+            to: "held",
+            createdAt: FieldValue.serverTimestamp(),
+          });
+        }
+        if (exchangeFeeSeller > 0) {
+          const units = majorToWalletUnits(exchangeFeeSeller, "pharmacy");
+          walletDelta(proposal.toPharmacyId, -units, units);
+          transaction.set(db.collection("ledger").doc(), {
+            type: "courier_fee_hold_created",
+            proposalId,
+            deliveryId: deliveryRef.id,
+            userId: proposal.toPharmacyId,
+            amount: exchangeFeeSeller,
+            currency: resolvedDeliveryCurrency,
+            from: "available",
+            to: "held",
+            createdAt: FieldValue.serverTimestamp(),
+          });
+        }
+      }
+      // Purchase acceptance also writes the seller lot, so proposal creation
+      // and acceptance on that lot cannot silently cross at commit time.
+      if (!inventoryChanges.has(inventoryRef.id)) inventoryDelta(inventoryRef.id, 0, 0);
+      for (const [id, change] of walletChanges) {
+        const fields: Record<string, unknown> = { updatedAt: FieldValue.serverTimestamp() };
+        if (change.available) fields.available = FieldValue.increment(change.available);
+        if (change.held) fields.held = FieldValue.increment(change.held);
+        if (change.deducted) fields.deducted = FieldValue.increment(change.deducted);
+        transaction.update(db.collection("wallets").doc(id), fields);
+      }
+      for (const [id, change] of inventoryChanges) {
+        const fields: Record<string, unknown> = { proposalActivityAt: FieldValue.serverTimestamp() };
+        if (change.available || change.reserved) fields.updatedAt = FieldValue.serverTimestamp();
+        if (change.available) fields.availableQuantity = FieldValue.increment(change.available);
+        if (change.reserved) fields.reservedQuantity = FieldValue.increment(change.reserved);
+        transaction.update(db.collection("pharmacy_inventory").doc(id), fields);
+      }
+      for (const loser of releasePlan.proposals) {
+        const loserData = loser.data;
+        const reservations = loserData.reservations as Record<string, unknown>;
+        transaction.update(db.collection("exchange_proposals").doc(loser.id), {
+          status: "cancelled",
+          cancelledBy: userId,
+          cancelledAt: FieldValue.serverTimestamp(),
+          cancelledReason: "Another proposal for this lot was accepted",
+          autoCancelledByProposalId: proposalId,
+          updatedAt: FieldValue.serverTimestamp(),
+          reservations: { walletReserved: null, inventoryReserved: null },
+        });
+        if (reservations.walletReserved) {
+          const details = loserData.details as Record<string, unknown>;
+          const currency = [loserData.currencyCode, details.currency,
+            loserWalletCurrencies.get(loserData.fromPharmacyId as string)]
+            .find((value): value is string => typeof value === "string" && value.length > 0) ?? null;
+          transaction.set(db.collection("ledger").doc(), {
+            type: "proposal_wallet_hold_released",
+            proposalId: loser.id,
+            acceptedProposalId: proposalId,
+            userId: loserData.fromPharmacyId,
+            amount: reservations.walletReserved,
+            currency,
+            from: "held",
+            to: "available",
+            reason: "another_proposal_accepted",
+            createdAt: FieldValue.serverTimestamp(),
+          });
+        }
+      }
       transaction.set(deliveryRef, deliveryData);
 
       logger.info(
@@ -460,6 +745,11 @@ export const acceptExchangeProposal = onCall<AcceptProposalData>(
         deliveryId: deliveryRef.id, // Link to delivery order
         updatedAt: FieldValue.serverTimestamp(),
         acceptanceNotes: notes || "",
+        ...(isPhysicalExchange ? {
+          "reservations.ownerInventoryReserved": ownerQuantity,
+          "reservations.buyerCourierFeeReserved": exchangeFeeBuyer,
+          "reservations.sellerCourierFeeReserved": exchangeFeeSeller,
+        } : {}),
       });
 
       logger.info(
@@ -477,6 +767,7 @@ export const acceptExchangeProposal = onCall<AcceptProposalData>(
         success: true,
         proposalId,
         deliveryId: deliveryRef.id,
+        automaticallyCancelledProposalCount: releasePlan.proposals.length,
         status: "accepted",
         delivery: {
           id: deliveryRef.id,

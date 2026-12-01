@@ -47,6 +47,9 @@ export const ALLOWED_FUNCTIONS_IGNORE = Object.freeze([
   // writes into the tree BEFORE the artefact is hashed. Not excluding them
   // made the hash capture a per-run log and stop being reproducible.
   "*-debug.log",
+  // Demo fixture backups may contain credentials. .gitignore is not used by
+  // Firebase's Functions packager, so this exclusion must be explicit.
+  ".demo-backups",
   "firebase-debug.log",
   "firebase-debug.*.log",
   ".runtimeconfig.json",
@@ -57,7 +60,7 @@ export const ALLOWED_FUNCTIONS_IGNORE = Object.freeze([
  * upload from carrying hundreds of MB and the git history; `*-debug.log` keeps
  * the artefact hash deterministic across runs.
  */
-export const REQUIRED_FUNCTIONS_IGNORE = Object.freeze(["node_modules", ".git", "*-debug.log"]);
+export const REQUIRED_FUNCTIONS_IGNORE = Object.freeze(["node_modules", ".git", "*-debug.log", ".demo-backups"]);
 
 function refuse(code, message) {
   return { ok: false, code, message };
@@ -400,39 +403,176 @@ export function combineFailureWithRelease(original, release) {
   };
 }
 
-export function checkContractPrerequisite({ phase }) {
+export function checkContractPrerequisite({ phase, proof, gitSha, functionsArtifactHash }) {
   if (phase !== "contract") return accept();
-  return refuse(
-    "CONTRACT_NEEDS_REMOTE_PROOF",
-    "The 'contract' phase tightens rules and removes old paths. Authorising " +
-      "it requires proof that a matching 'expand' really shipped and was " +
-      "verified — and the local .deploy/ manifest cannot provide that: it is " +
-      "machine-local, gitignored, and writable by hand.\n" +
-      "Choose an authoritative store (staging document, CI artefact, release) " +
-      "before this phase is enabled."
-  );
+  if (!proof || proof.project !== ALLOWED_PROJECT || proof.phase !== "expand" ||
+      proof.status !== "verified" || proof.gitSha !== gitSha ||
+      proof.functionsArtifactHash !== functionsArtifactHash ||
+      !/^sha256:[0-9a-f]{64}$/.test(String(proof.hostingArtifactHashes?.app ?? "")) ||
+      !/^sha256:[0-9a-f]{64}$/.test(String(proof.hostingArtifactHashes?.admin ?? "")) ||
+      !/^sha256:[0-9a-f]{64}$/.test(String(functionsArtifactHash ?? "")) ||
+      !Array.isArray(proof.remoteFunctions) || proof.remoteFunctions.length === 0 ||
+      proof.remoteFunctions.length !== proof.functionNames?.length ||
+      proof.remoteFunctions.some((fn) => fn.artifactHash !== functionsArtifactHash || !fn.revision || !fn.uri) ||
+      !/^sha256:[0-9a-f]{64}$/.test(String(proof.remoteHosting?.app?.artifactHash ?? "")) ||
+      !/^sha256:[0-9a-f]{64}$/.test(String(proof.remoteHosting?.admin?.artifactHash ?? "")) ||
+      !proof.remoteHosting?.app?.version || !proof.remoteHosting?.admin?.version ||
+      !/^\.deploy[\\/]rollback-before-/.test(String(proof.rollbackSnapshot ?? "")) ||
+      typeof proof.writtenAt?.toMillis !== "function" ||
+      !Number.isFinite(Date.parse(proof.verifiedAt ?? ""))) {
+    return refuse(
+      "CONTRACT_NEEDS_REMOTE_PROOF",
+      "The 'contract' phase requires a matching, verified expand proof read " +
+        "from staging Firestore. A local .deploy/ manifest is writable by hand " +
+        "and cannot authorise restrictive Rules."
+    );
+  }
+  return accept({ gitSha, functionsArtifactHash });
 }
 
-/**
- * The refusal returned for a phase that performs mutations and is not wired.
- *
- * A pure function rather than an inline string because this exact wording has
- * already been "corrected" twice without the change reaching the file: a
- * silent no-op in an editing step left the message recommending the very
- * bypass it must forbid. Visual review missed it both times. Extracted so a
- * test can assert what it must NOT say.
- */
-export function phaseNotImplementedVerdict(phase) {
-  return refuse(
-    "PHASE_NOT_IMPLEMENTED",
-    `Phase '${phase}' performs mutations and is intentionally not wired yet.\n` +
-      `Every gate above passed, so the commit is admissible — but mutations ` +
-      `stay CLOSED until this entry point has been reviewed.\n\n` +
-      `Do not route around this gate. Bypassing it is what put restrictive ` +
-      `rules live while the callable replacing the forbidden write had not ` +
-      `shipped. An exceptional deployment requires the manual procedure, run ` +
-      `by someone who has audited it, and recorded afterwards.`
-  );
+/** Fail closed when the remote Functions inventory is incomplete or malformed. */
+export function checkRemoteFunctions({ response, expectedNames }) {
+  const rows = Array.isArray(response?.result) ? response.result : null;
+  if (!rows || !Array.isArray(expectedNames) || expectedNames.length === 0) {
+    return refuse("FUNCTIONS_REMOTE_UNREADABLE", "The remote Functions inventory is unreadable.");
+  }
+  const actual = new Set(rows.map((row) => {
+    const raw = row?.id ?? row?.name;
+    if (row?.region !== "europe-west1" || row?.runtime !== "nodejs22" ||
+        row?.platform !== "gcfv2" || row?.state !== "ACTIVE") return null;
+    return typeof raw === "string" ? raw.split("/").at(-1) : null;
+  }).filter(Boolean));
+  const missing = expectedNames.filter((name) => !actual.has(name));
+  if (missing.length) {
+    return refuse("FUNCTIONS_REMOTE_MISSING", `Staging is missing ${missing.length} expected Function(s): ${missing.join(", ")}.`);
+  }
+  return accept({ observed: actual.size, expected: expectedNames.length });
+}
+
+/** Ensure each web build uses configuration issued by the staging project. */
+export function checkWebSdkConfig({ response, apiKey, appId, senderId }) {
+  const file = response?.result?.fileContents;
+  if (typeof file !== "string") {
+    return refuse("WEB_SDK_CONFIG_UNREADABLE", "Staging Firebase Web SDK configuration is unreadable.");
+  }
+  let config;
+  try {
+    const first = file.indexOf("{");
+    const last = file.lastIndexOf("}");
+    config = JSON.parse(file.slice(first, last + 1));
+  } catch {
+    return refuse("WEB_SDK_CONFIG_UNREADABLE", "Staging Firebase Web SDK configuration is not JSON.");
+  }
+  if (config.projectId !== ALLOWED_PROJECT || config.apiKey !== apiKey ||
+      config.appId !== appId || String(config.messagingSenderId) !== String(senderId)) {
+    return refuse("WEB_SDK_CONFIG_MISMATCH", "Web build configuration does not match the Firebase app registered on staging.");
+  }
+  return accept();
+}
+
+export function checkStagingHostingTargets(rc, config) {
+  const targets = rc?.targets?.[ALLOWED_PROJECT]?.hosting;
+  const hosted = config?.hosting;
+  if (!Array.isArray(hosted) || hosted.length !== 2 ||
+      hosted[0]?.target !== "admin" || hosted[0]?.public !== "admin_panel/build/web" ||
+      hosted[1]?.target !== "app" || hosted[1]?.public !== "pharmapp_unified/build/web" ||
+      JSON.stringify(targets?.admin) !== JSON.stringify(["mediexchange-staging-admin"]) ||
+      JSON.stringify(targets?.app) !== JSON.stringify(["mediexchange-staging"])) {
+    return refuse("HOSTING_TARGET_MISMATCH", "Staging Hosting target mappings or build directories differ from the reviewed configuration.");
+  }
+  return accept();
+}
+
+export function checkStagingRuntimeEnv({ staging, generic }) {
+  const hasFlag = (text, value) => new RegExp(`^\\s*SANDBOX_ENABLED\\s*=\\s*${value}\\s*$`, "m").test(String(text ?? ""));
+  if (!hasFlag(staging, "true")) {
+    return refuse("STAGING_ENV_MISSING", "functions/.env.mediexchange-staging must set SANDBOX_ENABLED=true for the demo runtime.");
+  }
+  if (/^\s*SANDBOX_ENABLED\s*=/m.test(String(generic ?? ""))) {
+    return refuse("GENERIC_SANDBOX_ENV_FORBIDDEN", "functions/.env sets SANDBOX_ENABLED without a project suffix; remove the ambiguity before staging deployment.");
+  }
+  return accept();
+}
+
+export function checkContractRecord({ proof, gitSha, rulesHash }) {
+  if (proof?.contract?.gitSha !== gitSha || proof?.contract?.rulesHash !== rulesHash ||
+      !/^projects\/mediexchange-staging\/rulesets\/[^/]+$/.test(String(proof?.contract?.ruleset ?? "")) ||
+      !/^sha256:[0-9a-f]{64}$/.test(String(rulesHash ?? "")) ||
+      !Number.isFinite(Date.parse(proof?.contract?.verifiedAt ?? ""))) {
+    return refuse("RULES_CONTRACT_UNVERIFIED", "No matching remote record confirms that staging Rules were deployed for this commit.");
+  }
+  return accept();
+}
+
+/** Manual demo IDs are evidence only when Firestore confirms both fresh, settled flows. */
+export function checkDemoRecette({ receipt, verifiedAt, saleProposal, saleDelivery, saleLedger,
+  exchangeProposal, exchangeDelivery, exchangeLedger }) {
+  const ids = [receipt?.saleProposalId, receipt?.exchangeProposalId];
+  if (ids.some((id) => typeof id !== "string" || !/^[A-Za-z0-9_-]{4,}$/.test(id)) || ids[0] === ids[1]) {
+    return refuse("DEMO_RECETTE_MISSING", "Contract requires distinct sale and exchange proposal IDs in the local demo receipt.");
+  }
+  const millis = (value) => value?.toMillis?.() ??
+    (value instanceof Date ? value.getTime() :
+      (typeof value === "string" ? Date.parse(value) : NaN));
+  const started = millis(verifiedAt);
+  const fresh = (proposal, delivery) => Number.isFinite(started) &&
+    [proposal?.createdAt, delivery?.createdAt, proposal?.completedAt, delivery?.completedAt]
+      .every((value) => Number.isFinite(millis(value)) && millis(value) >= started);
+  const linked = (proposal, delivery, proposalId) =>
+    proposal?.status === "completed" && delivery?.status === "delivered" &&
+    typeof proposal?.deliveryId === "string" && proposal.deliveryId === delivery?.id &&
+    delivery?.proposalId === proposalId &&
+    typeof delivery?.courierId === "string" && delivery.courierId.length > 3 &&
+    proposal?.currencyCode === "GHS" && delivery?.currency === "GHS" &&
+    fresh(proposal, delivery);
+  const major = (value) => typeof value === "number" && Number.isFinite(value) && value >= 0;
+  const cents = (value) => major(value) ? Math.round(value * 100) : NaN;
+  const entries = (rows, type) => Array.isArray(rows) ? rows.filter((row) => row?.type === type) : [];
+  const courierPayment = (rows, delivery, proposalId, requireProposalId) => {
+    const paid = entries(rows, "courier_payment");
+    return paid.length === 1 && paid[0].userId === delivery?.courierId &&
+      paid[0].deliveryId === delivery?.id && paid[0].currency === "GHS" &&
+      (!requireProposalId || paid[0].proposalId === proposalId) &&
+      major(paid[0].amount) && paid[0].amount > 0 &&
+      cents(paid[0].amount) === cents(delivery?.courierFee) ? paid[0] : null;
+  };
+  if (!linked(saleProposal, saleDelivery, ids[0]) || saleProposal?.details?.type !== "purchase") {
+    return refuse("SALE_RECETTE_INCOMPLETE", "Sale must be created and completed after expand, linked to its GHS delivery and courier.");
+  }
+  const salePayment = entries(saleLedger, "exchange_delivery_payment");
+  if (!courierPayment(saleLedger, saleDelivery, ids[0], false) || salePayment.length !== 1 ||
+      salePayment[0].deliveryId !== saleDelivery.id || salePayment[0].proposalId !== ids[0] ||
+      salePayment[0].currency !== "GHS" || !major(salePayment[0].totalAmount) ||
+      salePayment[0].totalAmount <= 0 ||
+      cents(salePayment[0].totalAmount) !== cents(saleProposal.details?.totalPrice)) {
+    return refuse("SALE_LEDGER_INCOMPLETE", "Sale medicine payment or courier payment is missing, duplicated, or inconsistent in GHS.");
+  }
+  if (!linked(exchangeProposal, exchangeDelivery, ids[1]) || exchangeProposal?.details?.type !== "exchange" ||
+      exchangeDelivery?.stockTransit?.version !== 1 ||
+      exchangeDelivery?.stockTransit?.outbound?.state !== "received_pending" ||
+      exchangeDelivery?.stockTransit?.return?.state !== "received_pending" ||
+      exchangeDelivery?.sandboxJourney?.outboundPhase !== "delivered" ||
+      exchangeDelivery?.sandboxJourney?.returnPhase !== "return_delivered" ||
+      exchangeDelivery?.sandboxJourney?.updatedBy !== exchangeDelivery.courierId ||
+      !Number.isFinite(millis(exchangeDelivery?.sandboxJourney?.updatedAt)) ||
+      millis(exchangeDelivery?.sandboxJourney?.updatedAt) < started) {
+    return refuse("EXCHANGE_RECETTE_INCOMPLETE", "Exchange must have a courier and two physical receipts after expand.");
+  }
+  const exchangePaid = courierPayment(exchangeLedger, exchangeDelivery, ids[1], true);
+  const fees = entries(exchangeLedger, "courier_fee");
+  const expectedParties = [exchangeProposal?.fromPharmacyId, exchangeProposal?.toPharmacyId].sort();
+  if (!exchangePaid || exchangePaid.currencyCode !== "GHS" ||
+      !Number.isInteger(exchangePaid.amountMinor) || exchangePaid.amountMinor !== cents(exchangePaid.amount) ||
+      fees.length !== 2 ||
+      JSON.stringify(fees.map((fee) => fee.userId).sort()) !== JSON.stringify(expectedParties) ||
+      fees.some((fee) => fee.currency !== "GHS" || fee.currencyCode !== "GHS" ||
+        fee.from !== "held" || fee.deliveryId !== exchangeDelivery.id || fee.proposalId !== ids[1] ||
+        fee.courierId !== exchangeDelivery.courierId || !major(fee.amount) ||
+        !Number.isInteger(fee.amountMinor) || fee.amountMinor !== cents(fee.amount)) ||
+      fees.reduce((total, fee) => total + fee.amountMinor, 0) !== exchangePaid.amountMinor) {
+    return refuse("EXCHANGE_LEDGER_INCOMPLETE", "Exchange courier fee holds and payment do not balance in GHS.");
+  }
+  return accept({ saleProposalId: ids[0], exchangeProposalId: ids[1] });
 }
 
 /**
@@ -491,9 +631,11 @@ export function checkNoConcurrentRun(lock, nowMs) {
  */
 export const PHASE_REQUIRED_TOOLS = Object.freeze({
   preflight: ["node", "npm", "java"],
-  expand: ["node", "npm", "flutter"],
-  contract: ["node", "npm"],
-  verify: ["node", "npm"],
+  // Every phase repeats the Rules emulator gate. Expand also builds both web
+  // targets before any remote mutation.
+  expand: ["node", "npm", "java", "flutter"],
+  contract: ["node", "npm", "java"],
+  verify: ["node", "npm", "java"],
 });
 
 /**

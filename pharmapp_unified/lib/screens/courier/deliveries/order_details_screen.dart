@@ -1,15 +1,41 @@
+import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../../../models/delivery.dart';
 import '../../../services/courier_location_service.dart';
+import '../../../services/delivery_service.dart';
 
-class OrderDetailsScreen extends StatelessWidget {
+class OrderDetailsScreen extends StatefulWidget {
   final Delivery delivery;
+  final Future<void> Function(String deliveryId)? acceptRunner;
+  final Stream<Map<String, dynamic>?>? transportPlanStream;
 
   const OrderDetailsScreen({
     super.key,
     required this.delivery,
+    this.acceptRunner,
+    this.transportPlanStream,
   });
+
+  @override
+  State<OrderDetailsScreen> createState() => _OrderDetailsScreenState();
+}
+
+class _OrderDetailsScreenState extends State<OrderDetailsScreen> {
+  Delivery get delivery => widget.delivery;
+  bool _isAccepting = false;
+  late final Stream<Map<String, dynamic>?> _transportPlanStream;
+
+  @override
+  void initState() {
+    super.initState();
+    _transportPlanStream = widget.transportPlanStream ??
+        FirebaseFirestore.instance
+            .collection('deliveries')
+            .doc(delivery.id)
+            .snapshots()
+            .map((snapshot) => snapshot.data());
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -27,52 +53,151 @@ class OrderDetailsScreen extends StatelessWidget {
             ),
         ],
       ),
-      body: SingleChildScrollView(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            // Status and Earnings Card
-            _buildHeaderCard(),
-            
-            const SizedBox(height: 16),
-            
-            // Pickup Location Card
-            _buildLocationCard(
-              title: 'Pickup Location',
-              location: delivery.pickup,
-              color: const Color(0xFF4CAF50),
-              icon: Icons.store,
-            ),
-            
-            const SizedBox(height: 16),
-            
-            // Delivery Location Card
-            _buildLocationCard(
-              title: 'Delivery Location',
-              location: delivery.delivery,
-              color: Colors.orange,
-              icon: Icons.local_hospital,
-            ),
-            
-            const SizedBox(height: 16),
-            
-            // Items Card
-            _buildItemsCard(),
-            
-            const SizedBox(height: 16),
-            
-            // Distance and Time Card
-            _buildDistanceCard(),
-            
-            const SizedBox(height: 24),
-            
-            // Action Buttons
-            if (delivery.isPending) _buildAcceptButton(context),
-          ],
+      body: StreamBuilder<Map<String, dynamic>?>(
+        stream: _transportPlanStream,
+        builder: (context, planSnapshot) => SingleChildScrollView(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              // Status and Earnings Card
+              _buildHeaderCard(),
+
+              const SizedBox(height: 16),
+
+              // Pickup Location Card
+              _buildLocationCard(
+                title: 'Pickup Location',
+                location: delivery.pickup,
+                color: const Color(0xFF4CAF50),
+                icon: Icons.store,
+              ),
+
+              const SizedBox(height: 16),
+
+              // Delivery Location Card
+              _buildLocationCard(
+                title: 'Delivery Location',
+                location: delivery.delivery,
+                color: Colors.orange,
+                icon: Icons.local_hospital,
+              ),
+
+              const SizedBox(height: 16),
+
+              _buildTransportPlan(planSnapshot),
+
+              // Items Card
+              _buildItemsCard(),
+
+              const SizedBox(height: 16),
+
+              // Distance and Time Card
+              _buildDistanceCard(),
+
+              const SizedBox(height: 24),
+
+              // Action Buttons
+              if (delivery.isPending)
+                _buildAcceptButton(context,
+                    planReady: _isPlanReady(planSnapshot)),
+            ],
+          ),
         ),
       ),
     );
+  }
+
+  bool _isPlanReady(AsyncSnapshot<Map<String, dynamic>?> snapshot) {
+    if (!snapshot.hasData || snapshot.hasError) return false;
+    final transit = snapshot.data?['stockTransit'];
+    if (transit is! Map || transit['version'] != 1) return true;
+    bool legReady(Object? value) =>
+        value is Map &&
+        (value['fromPharmacyId']?.toString().isNotEmpty ?? false) &&
+        (value['toPharmacyId']?.toString().isNotEmpty ?? false) &&
+        (value['medicineName']?.toString().isNotEmpty ?? false) &&
+        value['quantity'] is num &&
+        (value['quantity'] as num) > 0;
+    return legReady(transit['outbound']) && legReady(transit['return']);
+  }
+
+  Widget _buildTransportPlan(AsyncSnapshot<Map<String, dynamic>?> snapshot) {
+    if (snapshot.hasError) {
+      return const Card(
+        child: Padding(
+          padding: EdgeInsets.all(16),
+          child: Text('Transport plan unavailable. Please retry.'),
+        ),
+      );
+    }
+    final transit = snapshot.data?['stockTransit'];
+    if (transit is! Map || transit['version'] != 1) {
+      return snapshot.hasData
+          ? const SizedBox.shrink()
+          : const Card(
+              child: Padding(
+              padding: EdgeInsets.all(16),
+              child: Text('Loading transport plan…'),
+            ));
+    }
+    final outbound = transit['outbound'];
+    final returnLeg = transit['return'];
+    if (outbound is! Map || returnLeg is! Map || !_isPlanReady(snapshot)) {
+      return const Card(
+        child: Padding(
+          padding: EdgeInsets.all(16),
+          child: Text('Transport plan is incomplete.'),
+        ),
+      );
+    }
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 16),
+      child: Card(
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text('Transport plan · 2 legs',
+                  style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+              const SizedBox(height: 12),
+              _buildTransportLeg('Outbound', outbound),
+              const Divider(height: 24),
+              _buildTransportLeg('Return', returnLeg),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildTransportLeg(String label, Map leg) {
+    final from = _pharmacyName(leg['fromPharmacyId']);
+    final to = _pharmacyName(leg['toPharmacyId']);
+    final medicine = (leg['medicineName'] ?? '').toString();
+    final quantity = leg['quantity']?.toString() ?? '?';
+    final lot = (leg['lotNumber'] ?? '').toString();
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text('$label: $from → $to',
+            style: const TextStyle(fontWeight: FontWeight.w600)),
+        const SizedBox(height: 4),
+        Text(
+            '$medicine · $quantity units · Lot ${lot.isEmpty ? 'not recorded' : lot}'),
+      ],
+    );
+  }
+
+  String _pharmacyName(Object? pharmacyId) {
+    if (pharmacyId == delivery.pickup.pharmacyId) {
+      return delivery.pickup.pharmacyName;
+    }
+    if (pharmacyId == delivery.delivery.pharmacyId) {
+      return delivery.delivery.pharmacyName;
+    }
+    return pharmacyId?.toString() ?? 'Unknown pharmacy';
   }
 
   Widget _buildHeaderCard() {
@@ -156,7 +281,7 @@ class OrderDetailsScreen extends StatelessWidget {
     final currentPosition = CourierLocationService.lastKnownPosition;
     double? distance;
     Duration? estimatedTime;
-    
+
     if (currentPosition != null && location.hasGPSLocation) {
       distance = CourierLocationService.calculateDistance(
         currentPosition.latitude,
@@ -164,7 +289,8 @@ class OrderDetailsScreen extends StatelessWidget {
         location.latitude!,
         location.longitude!,
       );
-      estimatedTime = CourierLocationService.calculateEstimatedDeliveryTime(distance);
+      estimatedTime =
+          CourierLocationService.calculateEstimatedDeliveryTime(distance);
     }
 
     return Card(
@@ -206,9 +332,7 @@ class OrderDetailsScreen extends StatelessWidget {
                   ),
               ],
             ),
-            
             const SizedBox(height: 12),
-            
             Text(
               location.pharmacyName,
               style: const TextStyle(
@@ -216,9 +340,7 @@ class OrderDetailsScreen extends StatelessWidget {
                 fontWeight: FontWeight.w600,
               ),
             ),
-            
             const SizedBox(height: 4),
-            
             Text(
               location.address,
               style: TextStyle(
@@ -226,7 +348,6 @@ class OrderDetailsScreen extends StatelessWidget {
                 color: Colors.grey[600],
               ),
             ),
-            
             if (location.phoneNumber != null) ...[
               const SizedBox(height: 8),
               InkWell(
@@ -251,7 +372,6 @@ class OrderDetailsScreen extends StatelessWidget {
                 ),
               ),
             ],
-            
             if (location.contactPerson != null) ...[
               const SizedBox(height: 4),
               Row(
@@ -272,7 +392,6 @@ class OrderDetailsScreen extends StatelessWidget {
                 ],
               ),
             ],
-            
             if (distance != null && estimatedTime != null) ...[
               const SizedBox(height: 12),
               Container(
@@ -333,9 +452,7 @@ class OrderDetailsScreen extends StatelessWidget {
                 ),
               ],
             ),
-            
             const SizedBox(height: 16),
-            
             ...delivery.items.map((item) => _buildItemRow(item)),
           ],
         ),
@@ -367,9 +484,7 @@ class OrderDetailsScreen extends StatelessWidget {
               size: 20,
             ),
           ),
-          
           const SizedBox(width: 12),
-          
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -402,7 +517,6 @@ class OrderDetailsScreen extends StatelessWidget {
               ],
             ),
           ),
-          
           if (item.pricePerUnit != null)
             Text(
               Delivery.formatAmount(item.totalPrice, delivery.currency),
@@ -418,8 +532,10 @@ class OrderDetailsScreen extends StatelessWidget {
 
   Widget _buildDistanceCard() {
     final currentPosition = CourierLocationService.lastKnownPosition;
-    
-    if (currentPosition == null || !delivery.pickup.hasGPSLocation || !delivery.delivery.hasGPSLocation) {
+
+    if (currentPosition == null ||
+        !delivery.pickup.hasGPSLocation ||
+        !delivery.delivery.hasGPSLocation) {
       return Container();
     }
 
@@ -465,9 +581,7 @@ class OrderDetailsScreen extends StatelessWidget {
                 ),
               ],
             ),
-            
             const SizedBox(height: 16),
-            
             Row(
               children: [
                 Expanded(
@@ -475,7 +589,8 @@ class OrderDetailsScreen extends StatelessWidget {
                     'To Pickup',
                     CourierLocationService.formatDistance(distanceToPickup),
                     CourierLocationService.formatDuration(
-                      CourierLocationService.calculateEstimatedDeliveryTime(distanceToPickup),
+                      CourierLocationService.calculateEstimatedDeliveryTime(
+                          distanceToPickup),
                     ),
                   ),
                 ),
@@ -490,21 +605,21 @@ class OrderDetailsScreen extends StatelessWidget {
                     'Pickup to Delivery',
                     CourierLocationService.formatDistance(totalDistance),
                     CourierLocationService.formatDuration(
-                      CourierLocationService.calculateEstimatedDeliveryTime(totalDistance),
+                      CourierLocationService.calculateEstimatedDeliveryTime(
+                          totalDistance),
                     ),
                   ),
                 ),
               ],
             ),
-            
             const SizedBox(height: 16),
-            
             Container(
               padding: const EdgeInsets.all(12),
               decoration: BoxDecoration(
                 color: const Color(0xFF4CAF50).withValues(alpha: 0.1),
                 borderRadius: BorderRadius.circular(8),
-                border: Border.all(color: const Color(0xFF4CAF50).withValues(alpha: 0.3)),
+                border: Border.all(
+                    color: const Color(0xFF4CAF50).withValues(alpha: 0.3)),
               ),
               child: Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -564,11 +679,11 @@ class OrderDetailsScreen extends StatelessWidget {
     );
   }
 
-  Widget _buildAcceptButton(BuildContext context) {
+  Widget _buildAcceptButton(BuildContext context, {required bool planReady}) {
     return SizedBox(
       width: double.infinity,
       child: ElevatedButton(
-        onPressed: () => _acceptDelivery(context),
+        onPressed: _isAccepting || !planReady ? null : _acceptDelivery,
         style: ElevatedButton.styleFrom(
           backgroundColor: const Color(0xFF4CAF50),
           foregroundColor: Colors.white,
@@ -577,13 +692,19 @@ class OrderDetailsScreen extends StatelessWidget {
             borderRadius: BorderRadius.circular(8),
           ),
         ),
-        child: const Text(
-          'Accept This Delivery',
-          style: TextStyle(
-            fontSize: 18,
-            fontWeight: FontWeight.bold,
-          ),
-        ),
+        child: _isAccepting
+            ? const SizedBox(
+                width: 20,
+                height: 20,
+                child: CircularProgressIndicator(strokeWidth: 2),
+              )
+            : const Text(
+                'Accept This Delivery',
+                style: TextStyle(
+                  fontSize: 18,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
       ),
     );
   }
@@ -591,7 +712,7 @@ class OrderDetailsScreen extends StatelessWidget {
   String _formatTime(DateTime dateTime) {
     final now = DateTime.now();
     final difference = now.difference(dateTime);
-    
+
     if (difference.inMinutes < 60) {
       return '${difference.inMinutes} min ago';
     } else if (difference.inHours < 24) {
@@ -613,13 +734,13 @@ class OrderDetailsScreen extends StatelessWidget {
 
   void _openLocationNavigation(DeliveryLocation location) {
     if (!location.hasGPSLocation) return;
-    
+
     final url = CourierLocationService.generateNavigationUrl(
       location.latitude!,
       location.longitude!,
       label: location.pharmacyName,
     );
-    
+
     _launchURL(url);
   }
 
@@ -639,9 +760,13 @@ class OrderDetailsScreen extends StatelessWidget {
     }
   }
 
-  void _acceptDelivery(BuildContext context) async {
+  Future<void> _acceptDelivery() async {
+    if (_isAccepting) return;
+    setState(() => _isAccepting = true);
     try {
-      // TODO: Implement accept delivery logic
+      await (widget.acceptRunner ??
+          DeliveryService.acceptDelivery)(delivery.id);
+      if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text('Delivery accepted successfully!'),
@@ -650,12 +775,15 @@ class OrderDetailsScreen extends StatelessWidget {
       );
       Navigator.pop(context);
     } catch (e) {
+      if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text('Failed to accept delivery: $e'),
           backgroundColor: Colors.red,
         ),
       );
+    } finally {
+      if (mounted) setState(() => _isAccepting = false);
     }
   }
 }

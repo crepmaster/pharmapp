@@ -6,6 +6,17 @@ Guide de référence pour Claude Code sur ce dépôt. **Source de vérité uniqu
 
 ---
 
+## 📍 ÉTAT AU 2026-12-01 — après la démo Ordre, cap sur le pilote Accra
+
+- **Démo à l'Ordre des pharmaciens (28/09/2026)** sur `mediexchange-staging` (Ghana/Kumasi, GHS) : vente + échange aller-retour, coursier web. Code démo = branche `demo/ordre-pharmaciens-2026-09-28` (SHA `43bd5201`), fusionnée dans `main` le 2026-12-01 (avec le correctif du test de concurrence `firestore-rules-proposal-accept-concurrency`). Runbook : [docs/release/ORDRE_DEMO_RUNBOOK.md](docs/release/ORDRE_DEMO_RUNBOOK.md).
+- **Retour de l'Ordre : bon.** Une seule demande : **une facture émise à l'acheteur en fin de transaction** (feature à contractualiser). Question ouverte : anonymat des contreparties (limiter le contournement) ; incompatible avec une facture légale et la traçabilité — piste : pseudonymat jusqu'à l'acceptation. Non décidé.
+- **Pilote financé** : **Ghana / Accra**, sur le projet prod `mediexchange`, **argent réel** au cutover (Paystack à configurer). Extension Ghana ensuite, avec un découpage des villes en **zones** défini avec le transporteur (notion absente du modèle actuel).
+- **Prod `mediexchange` : données effaçables** (décision André 2026-12-01) — repartir d'une base vierge, snapshot préalable.
+- **Constats bloquants pour le pilote** : (1) le circuit de déploiement contrôlé est verrouillé sur staging (`ALLOWED_PROJECT` dans [scripts/deployChecks.mjs](scripts/deployChecks.mjs), `SANDBOX_ENABLED=true` exigé) — aucun chemin prod ; (2) Paystack ne couvre que la recharge — **aucun versement réel** (pas de Paystack Transfers), les retraits sont sandbox/admin ; (3) l'ADC Google local, lisible par `CodexSandboxUsers` et avec des droits prod, est à révoquer/réémettre avant tout déploiement prod.
+- **Feuille de route** : 1) fusion démo → main ✅ ; 2) sécurité ADC ; 3) étendre le déploiement contrôlé à la prod (contrat + revue) ; 4) reset prod + config GH/Accra + déploiement + verify ; 5) facturation ; 6) cutover argent réel (Paystack live, webhooks, payouts, rapprochement) ; 7) zones/transporteur.
+
+---
+
 ## 🚨 RÈGLE 0 — Structure réelle du dépôt (2026-05-12)
 
 **Dossiers actifs (présents sur disque) :**
@@ -98,6 +109,8 @@ Si un document interne (ou une mémoire stale) mentionne `pharmacy_app/` ou `cou
 - Admin : <https://mediexchange-staging-admin.web.app>
 - Workflow staging-first (deploy, copie données prod→staging, promotion prod) : **[docs/release/STAGING_WORKFLOW.md](docs/release/STAGING_WORKFLOW.md)** (source de vérité du process). Build Flutter staging via `--dart-define=USE_STAGING=true` (+ clés `STAGING_*`, jamais committées).
 
+> ⚠️ **2026-12-01 : la prod `mediexchange` sera remise à zéro pour le pilote Accra** (voir « ÉTAT AU 2026-12-01 » en tête) ; le constat ci-dessous reste vrai jusque-là.
+>
 > ⚠️ **PROD est en retard sur `main`** (audit drift 2026-05-20) : 6 callables F-LICENSE (`createPharmacyRegistration`, `submitPharmacyLicense`, `adminVerifyPharmacyLicense`, `setCountryLicenseConfig`, `getMarketplacePharmacies`, `backfillLicenseGracePeriod`) ne sont PAS déployés en prod, et les 42 functions présentes y tournent avec du code antérieur aux sprints 2a→5. Idem Flutter/rules/indexes. Les nouveautés (F-LICENSE, trial, medicine-requests exchange, MSISDN) sont committées + prouvées sur staging mais **pas encore live**. Promotion = section 5 de STAGING_WORKFLOW.md (audits bloquants d'abord).
 
 ---
@@ -310,15 +323,17 @@ cd functions && npm run serve      # emulator (functions only)
 
 ### Deploy
 
-**Le déploiement direct est interdit.** Seul le preflight local est disponible :
+**Le déploiement direct est interdit.** Le point d'entrée contrôlé est :
 
 ```bash
 npm run deploy:staging -- preflight --project=mediexchange-staging
 ```
 
-Les phases `expand`, `contract` et `verify` ne sont pas implémentées. Aucune
-commande de déploiement Firebase ou GCloud ne doit être exécutée directement
-(voir [docs/adr/ADR-002-consolidated-deployment-surface.md](docs/adr/ADR-002-consolidated-deployment-surface.md)).
+Les phases `expand`, `contract` et `verify` sont décrites dans
+[STAGING_WORKFLOW.md](docs/release/STAGING_WORKFLOW.md). Elles exigent le même
+préflight local et, pour `contract`, une preuve distante de l'`expand`.
+Aucune commande de déploiement Firebase ou GCloud ne doit être exécutée
+directement (voir [ADR-002](docs/adr/ADR-002-consolidated-deployment-surface.md)).
 
 ### Audit drift remote vs local
 

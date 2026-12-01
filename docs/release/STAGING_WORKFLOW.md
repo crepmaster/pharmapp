@@ -25,25 +25,79 @@ Region functions partout : `europe-west1`. Firestore staging : Native,
 
 ## 2. Déployer une nouveauté sur STAGING
 
-> ⛔ **Le déploiement direct est interdit.** Seul le preflight local est disponible :
-> `npm run deploy:staging -- preflight --project=mediexchange-staging`
->
-> Les phases `expand`, `contract` et `verify` **ne sont pas implémentées**. Aucune
-> commande de déploiement Firebase ou GCloud ne doit être exécutée directement.
-> La séquence ci-dessous décrit l'état-cible **non exécutable** ; elle documente
-> ce que les phases mutantes automatiseront, pas une procédure à copier.
+> ⛔ **Le déploiement direct est interdit.** Les quatre phases passent par
+> `scripts/deploy-staging.mjs` et ciblent uniquement `mediexchange-staging`.
+> Cette implémentation est candidate : elle n'a pas encore été exercée sur le
+> projet distant. Une revue du diff et un préflight depuis un commit poussé
+> doivent précéder le premier `expand`.
 
-Pré-requis : code committé sur `main`, tests verts (`npm test`, `npm run test:rules`),
-`npm run deploy:staging -- preflight --project=mediexchange-staging` **PASS**.
+Pré-requis : worktree propre, commit poussé sur sa branche et visible par
+`git ls-remote origin`, Java, ADC pour écrire/lire la preuve Firestore et
+identité Firebase CLI autorisée à déployer sur staging. Le script réinstalle
+les dépendances verrouillées, reconstruit et teste Functions et Rules à
+chaque phase. `expand` reconstruit aussi les deux sites web. Aucune phase
+ne cible la production.
 
-État-cible des phases mutantes (NON EXÉCUTABLE tant qu'`expand`/`contract` ne sont
-pas livrées) :
+Pour `expand`, définir `FLUTTER_ROOT` vers le SDK Flutter (le script invoque
+son binaire Dart natif, sans `flutter.bat`) et fournir les fichiers locaux
+ignorés `pharmapp_unified/lib/firebase_options.dart` et
+`admin_panel/lib/firebase_options.dart`, ainsi que les dossiers d'assets
+déclarés dans leurs `pubspec.yaml`. Définir, pour **chaque** site, les trois
+variables `STAGING_APP_API_KEY`, `STAGING_APP_APP_ID`,
+`STAGING_APP_SENDER_ID`, puis les mêmes avec le préfixe `STAGING_ADMIN`.
+Le script confirme auprès de Firebase que ces valeurs appartiennent aux apps
+Web du projet staging avant de construire quoi que ce soit. Ces sept valeurs
+peuvent être placées dans `.deploy/staging-web.env.json` (ignoré Git). Le
+fichier `functions/.env.mediexchange-staging`, ignoré Git, doit contenir
+`SANDBOX_ENABLED=true` ; un `functions/.env` générique qui définit ce flag
+est refusé.
 
-| Phase future | Portée | Cible |
+Séquence contrôlée, à exécuter depuis la racine d'un checkout propre :
+
+```text
+npm run deploy:staging -- preflight --project=mediexchange-staging
+npm run deploy:staging -- expand --project=mediexchange-staging
+npm run deploy:staging -- contract --project=mediexchange-staging
+npm run deploy:staging -- verify --project=mediexchange-staging
+```
+
+Portée réelle :
+
+| Phase | Portée | Cible |
 |---|---|---|
-| `expand` | indexes Firestore, puis functions | `mediexchange-staging` |
-| `expand` | hosting app + admin (après `flutter build web --release --dart-define=USE_STAGING=true …`) | `mediexchange-staging` |
-| `contract` | rules Firestore (après `npm run test:rules` PASS) | `mediexchange-staging` |
+| `preflight` | installation, build, tests, hash, anti-dérive ; aucune mutation distante | local |
+| `expand` | Snapshot distant préalable, indexes, Functions, Hosting app puis admin ; comparaison des archives source de toutes les Functions et des fichiers complets des deux versions Hosting ; preuve d'expand écrite dans Firestore staging après succès | staging |
+| `contract` | Rules uniquement, après relecture des artefacts distants et d'un reçu de recette vente + échange vérifié dans Firestore ; comparaison du ruleset actif au fichier local après publication | staging |
+| `verify` | relit les preuves `expand` et `contract`, les sources Functions, les versions Hosting et le contenu Rules actif ; aucune mutation distante | staging |
+
+Un échec après un déploiement partiel **ne** produit **pas** de preuve de
+succès. Les Rules ne peuvent donc pas être durcies par `contract` tant que
+`expand` n'a pas été relancé et vérifié entièrement. Le document
+`deployment_proofs/staging-functions-expand` est la preuve distante ; le
+manifeste local `.deploy/` n'autorise jamais `contract`.
+
+Avant la première mutation, `expand` écrit un snapshot ignoré dans
+`.deploy/rollback-before-<sha8>-<horodatage>/` : manifeste, archives source
+des Functions, versions Hosting app/admin et ruleset actif. Il refuse si les
+anciennes générations du bucket source Functions ne sont pas conservées. La
+procédure de restauration ciblée est dans
+[STAGING_ROLLBACK.md](STAGING_ROLLBACK.md). Conserver ce dossier hors Git.
+
+Après `expand`, réaliser les deux parcours sur staging. Créer
+`.deploy/recette-<sha8>.json` avec les ID des propositions réellement créées :
+
+```json
+{"saleProposalId":"ID_PROPOSITION_VENTE","exchangeProposalId":"ID_PROPOSITION_ECHANGE"}
+```
+
+`contract` relit lui-même les propositions, livraisons et écritures `ledger`
+staging. Leur création et achèvement doivent être postérieurs à
+`proof.writtenAt`, l'horodatage serveur de la preuve `expand`. La vente doit
+être `completed`/`delivered`, en GHS, avec un paiement médicament cohérent
+et un paiement du livreur. L'échange doit l'être aussi, avec le contrat de
+stock transitoire version 1, les deux réceptions physiques
+(`received_pending`), le retour final et les deux frais retenus qui
+s'additionnent au paiement du livreur en GHS. Les ID seuls ne suffisent pas.
 
 Les clés staging passent par `--dart-define` (jamais committées ; config via
 `firebase apps:sdkconfig web`). `USE_STAGING` est géré dans `pharmapp_unified/lib/main.dart`,
@@ -147,8 +201,15 @@ Prérequis posés sur staging (2026-05-21) pour une validation hands-on :
 - **Sandbox activé** : `SANDBOX_ENABLED=true` (via `functions/.env.mediexchange-staging`,
   gitignored ; appliqué aux callables `sandboxCredit/Debit/AdvanceWithdrawal/SubscriptionSuccess`).
   → le crédit wallet in-app fonctionne **uniquement pour les comptes `*@promoshake.net`**.
-- **Super admin** : `admin@promoshake.net` / `Admin1234!` (doc `admins/{uid}`,
-  role super_admin, scopes GH+CM).
+- **Super admin** : compte `admins/{uid}` role super_admin, scopes GH+CM.
+  Identifiant et mot de passe détenus **hors dépôt** par le responsable
+  staging ; le mot de passe est chiffré DPAPI (utilisateur Windows courant)
+  dans un dossier de son profil réservé à son seul compte, jamais dans
+  `functions/.demo-backups/` ni dans `.deploy/`. Les demander au responsable staging ; ne jamais les faire
+  transiter par Git ou une messagerie, ni les recopier dans un document, un
+  script ou un log. L'ancien mot de passe, public dans l'historique Git depuis
+  le commit `497af377` (2026-05-21), est refusé par staging ; le mot de passe
+  du compte a été réinitialisé le 2026-09-26.
 - **Emails de test** : utiliser `*@promoshake.net` pour toute pharmacie test
   (sinon le crédit wallet est refusé : `NOT_TEST_ACCOUNT`).
 
@@ -157,7 +218,7 @@ Parcours de validation (mappé sur les 8 scénarios) :
 1. **S1/S2 — Inscription** : sur l'app, inscrire une pharmacie Ghana
    (`*@promoshake.net`, ville Accra). Sans licence → re-prompt `LICENSE_REQUIRED`.
    Avec licence `GH-1234` → compte créé `pending_verification`.
-2. **S3 — Verify** : sur l'admin (`admin@promoshake.net`), "License Reviews" →
+2. **S3 — Verify** : sur l'admin (compte super admin ci-dessus), "License Reviews" →
    verify → la pharmacie passe `verified` + trial démarre.
 3. **S4 — Purchase** : 2e pharmacie Accra, ajouter de l'inventaire, créditer le
    wallet via SandboxTestingScreen, créer une medicine request, faire une offre

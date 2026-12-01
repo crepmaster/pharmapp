@@ -1,6 +1,13 @@
 import { onRequest } from "firebase-functions/v2/https";
 import { getFirestore, FieldValue } from "firebase-admin/firestore";
 import { UnifiedAuthService } from "../shared/auth/unified-auth-service.js";
+import { resolveProjectId } from "../lib/sandboxGate.js";
+
+function retireTerritorylessRegistrationOnStaging(res: any): boolean {
+  if (resolveProjectId() !== 'mediexchange-staging') return false;
+  res.status(410).json({ success: false, error: 'ENDPOINT_RETIRED' });
+  return true;
+}
 
 /**
  * Sprint 2a F-LICENSE — Computes the initial `licenseStatus` for a freshly
@@ -69,6 +76,10 @@ export const createPharmacyUser = onRequest({ region: 'europe-west1' }, async (r
     res.status(204).send('');
     return;
   }
+
+  // This old path creates no country anchor and defaults the wallet to XAF.
+  // The current web app uses createPharmacyRegistration instead.
+  if (retireTerritorylessRegistrationOnStaging(res)) return;
 
   if (req.method !== 'POST') {
     res.status(405).json({
@@ -231,6 +242,9 @@ export const createCourierUser = onRequest({ region: 'europe-west1' }, async (re
     res.status(204).send('');
     return;
   }
+
+  // The canonical registration validates the courier country and wallet.
+  if (retireTerritorylessRegistrationOnStaging(res)) return;
 
   if (req.method !== 'POST') {
     res.status(405).json({
@@ -427,50 +441,9 @@ export const createAdminUser = onRequest({ region: 'europe-west1' }, async (req,
 });
 
 /**
- * 🧹 Enhanced Cleanup Test User (using unified service)
- * 
- * Updated cleanup function using the unified auth service
+ * Retired destructive test utility. Keep the export so an existing remote
+ * Function is replaced in place rather than removed during deployment.
  */
-export const cleanupTestUserUnified = onRequest({ region: 'europe-west1' }, async (req, res) => {
-  // Enable CORS
-  res.set('Access-Control-Allow-Origin', '*');
-  res.set('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-  res.set('Access-Control-Allow-Headers', 'Content-Type');
-
-  if (req.method === 'OPTIONS') {
-    res.status(204).send('');
-    return;
-  }
-
-  try {
-    // Get email from query parameter or request body
-    const email = (req.query.email as string) || req.body?.email;
-
-    if (!email) {
-      res.status(400).json({
-        success: false,
-        error: 'Email parameter is required',
-      });
-      return;
-    }
-
-    console.log(`🧹 Starting cleanup for: ${email}`);
-
-    // Use unified auth service cleanup
-    const result = await UnifiedAuthService.cleanupOrphanUser(email);
-
-    res.status(200).json({
-      ...result,
-      email,
-      timestamp: new Date().toISOString(),
-    });
-
-  } catch (error: any) {
-    console.error(`❌ Cleanup error: ${error.message}`);
-    res.status(500).json({
-      success: false,
-      error: error.message,
-      timestamp: new Date().toISOString(),
-    });
-  }
+export const cleanupTestUserUnified = onRequest({ region: 'europe-west1' }, (_req, res) => {
+  res.status(410).json({ success: false, error: 'ENDPOINT_RETIRED' });
 });

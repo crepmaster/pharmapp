@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
@@ -38,6 +40,8 @@ class _CreateProposalScreenState extends State<CreateProposalScreen> {
   // as a suffix on the price field. Loading placeholder is empty string so
   // the UI doesn't flash a wrong value before master data resolves.
   String selectedCurrency = '';
+  int _currencyDecimals = 2;
+  MasterDataSnapshot? _masterData;
   ProposalType proposalType = ProposalType.exchange; // Exchange is PRIMARY
   PharmacyInventoryItem? selectedMyInventory;
   List<PharmacyInventoryItem> myInventoryList = [];
@@ -77,7 +81,7 @@ class _CreateProposalScreenState extends State<CreateProposalScreen> {
           if (countryCode != null && countryCode.isNotEmpty) {
             final country = snapshot.countries[countryCode];
             final code = country?.defaultCurrencyCode;
-            if (code != null && code.isNotEmpty) {
+            if (code != null && code.isNotEmpty && snapshot.getCurrency(code)?.enabled == true) {
               resolvedCurrency = code;
             }
           }
@@ -90,21 +94,13 @@ class _CreateProposalScreenState extends State<CreateProposalScreen> {
       // Non-blocking — fee hint and currency lookup are best-effort.
     }
 
-    // Last-resort fallback : first enabled currency of the master snapshot.
-    // Reaches only if the pharmacy's countryCode is missing or unknown to
-    // master data — a data-quality bug that should be surfaced elsewhere,
-    // not silently blocking proposal creation.
-    if (resolvedCurrency == null) {
-      final enabled = snapshot.currencies.values
-          .where((c) => c.enabled)
-          .toList()
-        ..sort((a, b) => a.sortOrder.compareTo(b.sortOrder));
-      if (enabled.isNotEmpty) resolvedCurrency = enabled.first.code;
-    }
-
     if (!mounted) return;
     setState(() {
-      if (resolvedCurrency != null) selectedCurrency = resolvedCurrency;
+      _masterData = snapshot;
+      if (resolvedCurrency != null) {
+        selectedCurrency = resolvedCurrency;
+        _currencyDecimals = snapshot.getCurrency(resolvedCurrency)?.decimals ?? 2;
+      }
       _estimatedDeliveryFee = estimatedFee;
     });
   }
@@ -170,14 +166,9 @@ class _CreateProposalScreenState extends State<CreateProposalScreen> {
         debugPrint('  Item $i: ${item.medicine?.name ?? 'Unknown'} | Available: ${item.availableQuantity} | Expired: ${item.isExpired}');
       }
 
-      // FIX: Show ALL inventory items for exchange proposals (not filtered by availableForExchange)
-      // User can offer ANY medicine they have, even if not publicly listed
-      // This enables flexibility in exchange negotiations
-      final availableItems = items.where((item) =>
-        !item.isExpired &&
-        item.availableQuantity > 0
-        // NOTE: Removed availableForExchange filter - user can offer any inventory
-      ).toList();
+      final availableItems = items
+          .where((item) => !item.isExpired && item.availableQuantity > 0)
+          .toList();
 
       debugPrint('✅ Filtered available items: ${availableItems.length}');
 
@@ -188,7 +179,7 @@ class _CreateProposalScreenState extends State<CreateProposalScreen> {
         });
 
         if (availableItems.isEmpty) {
-          debugPrint('⚠️ No available inventory for exchange (all items expired or zero quantity)');
+          debugPrint('⚠️ No available inventory for exchange');
         } else {
           debugPrint('✅ Inventory loaded successfully for dropdown');
         }
@@ -444,30 +435,47 @@ class _CreateProposalScreenState extends State<CreateProposalScreen> {
                             ),
                             const SizedBox(height: 16),
 
+                            if (proposalType == ProposalType.exchange) ...[
+                              Text(
+                                'You receive ${medicine?.name ?? 'the marketplace medicine'} from this listing. '
+                                'Offer a medicine from your own inventory in return.',
+                              ),
+                              const SizedBox(height: 16),
+                            ],
+
                             // Exchange-Specific Fields
                             if (proposalType == ProposalType.exchange) ...[
-                              // Select Medicine to Trade
+                              // The offered lot may be private inventory; only the
+                              // requested lot must be listed on the marketplace.
                               DropdownButtonFormField<PharmacyInventoryItem>(
                                 value: selectedMyInventory,
-                                decoration: const InputDecoration(
-                                  labelText: 'Medicine to Trade *',
-                                  hintText: 'Select from your inventory',
-                                  border: OutlineInputBorder(),
-                                  prefixIcon: Icon(Icons.swap_horiz),
+                                decoration: InputDecoration(
+                                  labelText:
+                                      'Medicine from your inventory to offer *',
+                                  hintText:
+                                      'Select a medicine from your inventory',
+                                  helperText: myInventoryList.isEmpty &&
+                                          !isLoading
+                                      ? 'Add a medicine to your inventory first.'
+                                      : 'Your offered medicine does not need to be published.',
+                                  border: const OutlineInputBorder(),
+                                  prefixIcon: const Icon(Icons.swap_horiz),
                                 ),
                                 items: myInventoryList.map((item) {
                                   return DropdownMenuItem(
                                     value: item,
                                     child: Column(
-                                      crossAxisAlignment: CrossAxisAlignment.start,
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
                                       mainAxisSize: MainAxisSize.min,
                                       children: [
                                         Text(
                                           item.medicine?.name ?? 'Unknown',
-                                          style: const TextStyle(fontWeight: FontWeight.w600),
+                                          style: const TextStyle(
+                                              fontWeight: FontWeight.w600),
                                         ),
                                         Text(
-                                          '${item.availableQuantity} ${item.packaging} • ${item.medicine?.strength ?? ''}',
+                                          '${item.availableQuantity} ${item.packaging} available • ${item.medicine?.strength ?? ''}',
                                           style: TextStyle(
                                             fontSize: 12,
                                             color: Colors.grey[600],
@@ -480,11 +488,15 @@ class _CreateProposalScreenState extends State<CreateProposalScreen> {
                                 onChanged: (value) {
                                   setState(() {
                                     selectedMyInventory = value;
+                                    exchangeQuantityController.clear();
                                   });
                                 },
+                                autovalidateMode:
+                                    AutovalidateMode.onUserInteraction,
                                 validator: (value) {
-                                  if (proposalType == ProposalType.exchange && value == null) {
-                                    return 'Please select a medicine to trade';
+                                  if (proposalType == ProposalType.exchange &&
+                                      value == null) {
+                                    return 'Select a medicine from your inventory to offer';
                                   }
                                   return null;
                                 },
@@ -496,16 +508,20 @@ class _CreateProposalScreenState extends State<CreateProposalScreen> {
                               TextFormField(
                                 controller: exchangeQuantityController,
                                 decoration: InputDecoration(
-                                  labelText: 'Quantity to Trade *',
+                                  labelText: 'Quantity you offer *',
                                   hintText: selectedMyInventory != null
-                                      ? 'Max: ${selectedMyInventory!.availableQuantity}'
-                                      : 'Select medicine first',
+                                      ? 'Max available: ${selectedMyInventory!.availableQuantity}'
+                                      : 'Select your medicine first',
                                   border: const OutlineInputBorder(),
-                                  suffixText: selectedMyInventory?.packaging ?? 'units',
+                                  suffixText:
+                                      selectedMyInventory?.packaging ?? 'units',
                                   prefixIcon: const Icon(Icons.inventory_2),
                                 ),
                                 keyboardType: TextInputType.number,
                                 enabled: selectedMyInventory != null,
+                                autovalidateMode:
+                                    AutovalidateMode.onUserInteraction,
+                                onChanged: (_) => setState(() {}),
                                 validator: (value) {
                                   if (proposalType == ProposalType.exchange) {
                                     if (value == null || value.isEmpty) {
@@ -516,64 +532,15 @@ class _CreateProposalScreenState extends State<CreateProposalScreen> {
                                       return 'Enter a valid quantity';
                                     }
                                     if (selectedMyInventory != null &&
-                                        quantity > selectedMyInventory!.availableQuantity) {
-                                      return 'Cannot exceed ${selectedMyInventory!.availableQuantity} units';
+                                        quantity >
+                                            selectedMyInventory!
+                                                .availableQuantity) {
+                                      return 'Cannot exceed ${selectedMyInventory!.availableQuantity} available units';
                                     }
                                   }
                                   return null;
                                 },
                               ),
-
-                              const SizedBox(height: 16),
-
-                              // Exchange Summary
-                              if (selectedMyInventory != null && exchangeQuantityController.text.isNotEmpty)
-                                Container(
-                                  padding: const EdgeInsets.all(12),
-                                  decoration: BoxDecoration(
-                                    color: const Color(0xFF1976D2).withValues(alpha: 0.1),
-                                    borderRadius: BorderRadius.circular(8),
-                                    border: Border.all(color: const Color(0xFF1976D2)),
-                                  ),
-                                  child: Column(
-                                    crossAxisAlignment: CrossAxisAlignment.start,
-                                    children: [
-                                      const Text(
-                                        'Exchange Summary:',
-                                        style: TextStyle(
-                                          fontWeight: FontWeight.bold,
-                                          fontSize: 14,
-                                        ),
-                                      ),
-                                      const SizedBox(height: 8),
-                                      Row(
-                                        children: [
-                                          const Icon(Icons.arrow_forward, size: 16, color: Color(0xFF1976D2)),
-                                          const SizedBox(width: 8),
-                                          Expanded(
-                                            child: Text(
-                                              'You give: ${exchangeQuantityController.text} ${selectedMyInventory!.packaging} of ${selectedMyInventory!.medicine?.name ?? 'Unknown'}',
-                                              style: const TextStyle(fontSize: 13),
-                                            ),
-                                          ),
-                                        ],
-                                      ),
-                                      const SizedBox(height: 4),
-                                      Row(
-                                        children: [
-                                          const Icon(Icons.arrow_back, size: 16, color: Color(0xFF1976D2)),
-                                          const SizedBox(width: 8),
-                                          Expanded(
-                                            child: Text(
-                                              'You receive: ${quantityController.text.isEmpty ? "?" : quantityController.text} ${widget.inventoryItem.packaging} of ${widget.inventoryItem.medicine?.name ?? 'Unknown'}',
-                                              style: const TextStyle(fontSize: 13),
-                                            ),
-                                          ),
-                                        ],
-                                      ),
-                                    ],
-                                  ),
-                                ),
 
                               const SizedBox(height: 16),
                             ],
@@ -583,9 +550,10 @@ class _CreateProposalScreenState extends State<CreateProposalScreen> {
                               controller: quantityController,
                               decoration: InputDecoration(
                                 labelText: proposalType == ProposalType.exchange
-                                    ? 'Quantity Requested *'
+                                    ? 'Quantity you receive *'
                                     : 'Quantity to Purchase *',
-                                hintText: 'Max: ${widget.inventoryItem.offeredQuantity}',
+                                hintText:
+                                    'Max: ${widget.inventoryItem.offeredQuantity}',
                                 border: const OutlineInputBorder(),
                                 suffixText: widget.inventoryItem.packaging,
                                 prefixIcon: Icon(
@@ -595,6 +563,9 @@ class _CreateProposalScreenState extends State<CreateProposalScreen> {
                                 ),
                               ),
                               keyboardType: TextInputType.number,
+                              autovalidateMode:
+                                  AutovalidateMode.onUserInteraction,
+                              onChanged: (_) => setState(() {}),
                               validator: (value) {
                                 if (value == null || value.isEmpty) {
                                   return 'Quantity is required';
@@ -603,7 +574,8 @@ class _CreateProposalScreenState extends State<CreateProposalScreen> {
                                 if (quantity == null || quantity <= 0) {
                                   return 'Enter a valid quantity';
                                 }
-                                if (quantity > widget.inventoryItem.offeredQuantity) {
+                                if (quantity >
+                                    widget.inventoryItem.offeredQuantity) {
                                   return 'Cannot exceed ${widget.inventoryItem.offeredQuantity} units';
                                 }
                                 return null;
@@ -611,6 +583,47 @@ class _CreateProposalScreenState extends State<CreateProposalScreen> {
                             ),
 
                             const SizedBox(height: 16),
+
+                            if (proposalType == ProposalType.exchange &&
+                                selectedMyInventory != null &&
+                                (int.tryParse(exchangeQuantityController.text) ?? 0) > 0 &&
+                                (int.tryParse(exchangeQuantityController.text) ?? 0) <=
+                                    selectedMyInventory!.availableQuantity &&
+                                (int.tryParse(quantityController.text) ?? 0) > 0 &&
+                                (int.tryParse(quantityController.text) ?? 0) <=
+                                    widget.inventoryItem.offeredQuantity)
+                              Container(
+                                padding: const EdgeInsets.all(12),
+                                decoration: BoxDecoration(
+                                  color: const Color(0xFF1976D2)
+                                      .withValues(alpha: 0.1),
+                                  borderRadius: BorderRadius.circular(8),
+                                  border: Border.all(
+                                      color: const Color(0xFF1976D2)),
+                                ),
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    const Text(
+                                      'Exchange Summary:',
+                                      style: TextStyle(
+                                          fontWeight: FontWeight.bold,
+                                          fontSize: 14),
+                                    ),
+                                    const SizedBox(height: 8),
+                                    Text(
+                                      'You give: ${exchangeQuantityController.text} ${selectedMyInventory!.packaging} of ${selectedMyInventory!.medicine?.name ?? 'Unknown'}',
+                                    ),
+                                    const SizedBox(height: 4),
+                                    Text(
+                                      'You receive: ${quantityController.text} ${widget.inventoryItem.packaging} of ${widget.inventoryItem.medicine?.name ?? 'Unknown'}',
+                                    ),
+                                  ],
+                                ),
+                              ),
+
+                            if (proposalType == ProposalType.exchange)
+                              const SizedBox(height: 16),
 
                             // Price Offer (only for purchase). Round-4
                             // optimize — currency is server-derived from
@@ -638,11 +651,15 @@ class _CreateProposalScreenState extends State<CreateProposalScreen> {
                                       return 'Price is required';
                                     }
                                     final price = double.tryParse(value);
-                                    if (price == null || price <= 0) {
+                                    if (price == null || !price.isFinite || price <= 0) {
                                       return 'Enter a valid price';
                                     }
                                     if (selectedCurrency.isEmpty) {
                                       return 'Currency not resolved yet — please wait';
+                                    }
+                                    final factor = math.pow(10, _currencyDecimals).toDouble();
+                                    if (((price * factor) - (price * factor).round()).abs() > 1e-7) {
+                                      return 'Use at most $_currencyDecimals decimal places for $selectedCurrency';
                                     }
                                   }
                                   return null;
@@ -736,10 +753,10 @@ class _CreateProposalScreenState extends State<CreateProposalScreen> {
                               fontSize: 13,
                             ),
                           ),
-                          if (_estimatedDeliveryFee != null) ...[
+                          if (_estimatedDeliveryFee != null && selectedCurrency.isNotEmpty) ...[
                             const SizedBox(height: 8),
                             Text(
-                              '• Estimated delivery fee: ${_estimatedDeliveryFee!.toStringAsFixed(0)} $selectedCurrency (set by courier at acceptance)',
+                              '• Estimated delivery fee: ${MoneyFormatter.formatMajor(_estimatedDeliveryFee!, currencyCode: selectedCurrency, master: _masterData)} (confirmed when the pharmacy accepts)',
                               style: TextStyle(
                                 color: Colors.blue.shade700,
                                 fontSize: 13,
@@ -813,7 +830,7 @@ class _CreateProposalScreenState extends State<CreateProposalScreen> {
     final quantity = int.tryParse(quantityController.text) ?? 0;
     final price = double.tryParse(priceController.text) ?? 0.0;
     final total = quantity * price;
-    return total.toStringAsFixed(2);
+    return total.toStringAsFixed(_currencyDecimals);
   }
 
   Future<void> _submitProposal() async {
@@ -925,19 +942,22 @@ class _CreateProposalScreenState extends State<CreateProposalScreen> {
         final pricePerUnit = double.parse(priceController.text);
         final totalCost = quantity * pricePerUnit;
 
-        // FIX #3: Check wallet balance for purchase proposals
-        final hasSufficientBalance = await WalletService.hasSufficientBalance(
+        // Pharmacy wallet storage is legacy major × 100 in every currency.
+        // If the read fails or wallet currency differs, let the server report
+        // the authoritative reason instead of showing a false balance alert.
+        final currentBalance = await WalletService.getPharmacyBalanceMajor(
           currentUser.uid,
-          totalCost,
+          currencyCode: selectedCurrency,
         );
+        if (!mounted) return;
 
-        if (!hasSufficientBalance) {
-          final currentBalance = await WalletService.getBalance(currentUser.uid);
+        if (currentBalance != null &&
+            WalletService.pharmacyBalanceIsInsufficient(currentBalance, totalCost)) {
           if (mounted) {
             ScaffoldMessenger.of(context).showSnackBar(
               SnackBar(
                 content: Text(
-                  '❌ Insufficient balance. Required: ${totalCost.toStringAsFixed(2)} $selectedCurrency, Available: ${currentBalance.toStringAsFixed(2)} $selectedCurrency',
+                  '❌ Insufficient balance. Required: ${MoneyFormatter.formatMajor(totalCost, currencyCode: selectedCurrency, master: _masterData)}, Available: ${MoneyFormatter.formatMajor(currentBalance, currencyCode: selectedCurrency, master: _masterData)}',
                 ),
                 backgroundColor: Colors.red,
                 duration: const Duration(seconds: 6),

@@ -20,6 +20,12 @@ import {
   checkFunctionsIgnore,
   checkPredeployHook,
   checkContractPrerequisite,
+  checkRemoteFunctions,
+  checkWebSdkConfig,
+  checkStagingHostingTargets,
+  checkStagingRuntimeEnv,
+  checkContractRecord,
+  checkDemoRecette,
   checkNoConcurrentRun,
   checkRequiredTools,
   checkFirebaseRuntime,
@@ -34,7 +40,6 @@ import {
   checkFunctionsSource,
   checkFunctionsMain,
   parseJsonOrRefuse,
-  phaseNotImplementedVerdict,
   normaliseToolVersion,
   buildManifest,
   redactSecrets,
@@ -139,7 +144,7 @@ describe("commit is pushed — proven against the server, not a cached ref", () 
 describe("functions.ignore — explicit, and *-debug.log mandatory", () => {
   // The minimal valid list. `*-debug.log` is now required so the emulator logs
   // a Rules-then-hash preflight produces cannot enter the artefact hash.
-  const REQUIRED = ["node_modules", ".git", "*-debug.log"];
+  const REQUIRED = ["node_modules", ".git", "*-debug.log", ".demo-backups"];
 
   test("the required minimal list is accepted", () => {
     assert.equal(checkFunctionsIgnore({ functions: { ignore: [...REQUIRED] } }).ok, true);
@@ -158,6 +163,11 @@ describe("functions.ignore — explicit, and *-debug.log mandatory", () => {
     const r = checkFunctionsIgnore({ functions: { ignore: ["node_modules", ".git"] } });
     assert.equal(r.code, "FUNCTIONS_IGNORE_INCOMPLETE");
     assert.match(r.message, /\*-debug\.log/);
+  });
+
+  test("omitting the ignored demo credential backups is refused", () => {
+    assert.equal(checkFunctionsIgnore({ functions: { ignore: ["node_modules", ".git", "*-debug.log"] } }).code,
+      "FUNCTIONS_IGNORE_INCOMPLETE");
   });
 
   test("omitting node_modules or .git is still refused", () => {
@@ -299,6 +309,165 @@ describe("contract — a local manifest is never proof", () => {
     });
     assert.equal(r.code, "CONTRACT_NEEDS_REMOTE_PROOF");
     assert.match(r.message, /writable by hand/);
+  });
+
+  test("matching staging Firestore proof authorises the exact tested payload", () => {
+    const hash = `sha256:${"a".repeat(64)}`;
+    const proof = {
+      project: "mediexchange-staging", phase: "expand", status: "verified",
+      gitSha: "abc123", functionsArtifactHash: hash,
+      hostingArtifactHashes: { app: hash, admin: hash },
+      functionNames: ["health"],
+      remoteFunctions: [{ name: "health", artifactHash: hash, revision: "health-00001", uri: "https://example.test" }],
+      remoteHosting: {
+        app: { artifactHash: hash, version: "sites/mediexchange-staging/versions/1" },
+        admin: { artifactHash: hash, version: "sites/mediexchange-staging-admin/versions/1" },
+      },
+      rollbackSnapshot: ".deploy/rollback-before-abc123-1234",
+      writtenAt: { toMillis: () => Date.parse("2026-09-26T14:00:01.000Z") },
+      verifiedAt: "2026-09-26T14:00:00.000Z",
+    };
+    assert.equal(checkContractPrerequisite({ phase: "contract", proof, gitSha: "abc123", functionsArtifactHash: hash }).ok, true);
+    for (const altered of [
+      { ...proof, project: "mediexchange" },
+      { ...proof, status: "pending" },
+      { ...proof, gitSha: "other" },
+      { ...proof, functionsArtifactHash: `sha256:${"b".repeat(64)}` },
+      { ...proof, remoteFunctions: [{ ...proof.remoteFunctions[0], artifactHash: `sha256:${"b".repeat(64)}` }] },
+      { ...proof, remoteHosting: { ...proof.remoteHosting, app: { ...proof.remoteHosting.app, artifactHash: "bad" } } },
+      { ...proof, verifiedAt: "invalid" },
+      { ...proof, writtenAt: null },
+    ]) {
+      assert.equal(checkContractPrerequisite({ phase: "contract", proof: altered, gitSha: "abc123", functionsArtifactHash: hash }).code, "CONTRACT_NEEDS_REMOTE_PROOF");
+    }
+  });
+});
+
+describe("remote Functions inventory", () => {
+  const expectedNames = ["health", "createExchangeProposal"];
+  const row = (id) => ({ id, region: "europe-west1", runtime: "nodejs22", platform: "gcfv2", state: "ACTIVE" });
+  test("accepts the expected exported functions", () => {
+    assert.equal(checkRemoteFunctions({
+      response: { status: "success", result: [row("health"), row("createExchangeProposal")] },
+      expectedNames,
+    }).ok, true);
+  });
+  test("refuses a missing new callable, wrong region, or unreadable output", () => {
+    assert.equal(checkRemoteFunctions({ response: { result: [row("health")] }, expectedNames }).code, "FUNCTIONS_REMOTE_MISSING");
+    assert.equal(checkRemoteFunctions({ response: { result: [row("health"), { ...row("createExchangeProposal"), region: "us-central1" }] }, expectedNames }).code, "FUNCTIONS_REMOTE_MISSING");
+    assert.equal(checkRemoteFunctions({ response: {}, expectedNames }).code, "FUNCTIONS_REMOTE_UNREADABLE");
+  });
+});
+
+describe("staging Web SDK configuration", () => {
+  const config = { projectId: "mediexchange-staging", apiKey: "test-key", appId: "1:123:web:abc", messagingSenderId: "123" };
+  const response = { result: { fileContents: `firebase.initializeApp(${JSON.stringify(config)});` } };
+  test("accepts configuration issued for the selected staging app", () => {
+    assert.equal(checkWebSdkConfig({ response, apiKey: "test-key", appId: "1:123:web:abc", senderId: "123" }).ok, true);
+  });
+  test("refuses a production project or mismatched key without disclosing it", () => {
+    const wrong = checkWebSdkConfig({ response, apiKey: "wrong", appId: "1:123:web:abc", senderId: "123" });
+    assert.equal(wrong.code, "WEB_SDK_CONFIG_MISMATCH");
+    assert.equal(wrong.message.includes("test-key"), false);
+    assert.equal(checkWebSdkConfig({ response: { result: { fileContents: "invalid" } }, apiKey: "test-key", appId: "1:123:web:abc", senderId: "123" }).code, "WEB_SDK_CONFIG_UNREADABLE");
+  });
+});
+
+describe("staging Hosting target mapping", () => {
+  const rc = { targets: { "mediexchange-staging": { hosting: {
+    admin: ["mediexchange-staging-admin"], app: ["mediexchange-staging"],
+  } } } };
+  const config = { hosting: [
+    { target: "admin", public: "admin_panel/build/web" },
+    { target: "app", public: "pharmapp_unified/build/web" },
+  ] };
+  test("accepts both reviewed sites and build directories", () => {
+    assert.equal(checkStagingHostingTargets(rc, config).ok, true);
+  });
+  test("refuses a production site or swapped build", () => {
+    assert.equal(checkStagingHostingTargets({ targets: { "mediexchange-staging": { hosting: { ...rc.targets["mediexchange-staging"].hosting, app: ["app-mediexchange"] } } } }, config).code, "HOSTING_TARGET_MISMATCH");
+    assert.equal(checkStagingHostingTargets(rc, { hosting: [...config.hosting].reverse() }).code, "HOSTING_TARGET_MISMATCH");
+  });
+});
+
+describe("staging runtime environment", () => {
+  test("requires the project-specific sandbox flag", () => {
+    assert.equal(checkStagingRuntimeEnv({ staging: "SANDBOX_ENABLED=true\n", generic: null }).ok, true);
+    assert.equal(checkStagingRuntimeEnv({ staging: null, generic: null }).code, "STAGING_ENV_MISSING");
+    assert.equal(checkStagingRuntimeEnv({ staging: "SANDBOX_ENABLED=false", generic: null }).code, "STAGING_ENV_MISSING");
+  });
+  test("refuses a competing generic sandbox flag", () => {
+    assert.equal(checkStagingRuntimeEnv({ staging: "SANDBOX_ENABLED=true", generic: "SANDBOX_ENABLED=true" }).code, "GENERIC_SANDBOX_ENV_FORBIDDEN");
+  });
+});
+
+describe("remote Rules contract record", () => {
+  const hash = `sha256:${"c".repeat(64)}`;
+  const proof = { contract: { gitSha: "abc123", rulesHash: hash,
+    ruleset: "projects/mediexchange-staging/rulesets/older", verifiedAt: "2026-09-26T15:00:00Z" } };
+  test("accepts the Rules record for this commit and content", () => {
+    assert.equal(checkContractRecord({ proof, gitSha: "abc123", rulesHash: hash }).ok, true);
+  });
+  test("refuses a record from a different Rules file or missing contract", () => {
+    assert.equal(checkContractRecord({ proof, gitSha: "abc123", rulesHash: `sha256:${"d".repeat(64)}` }).code, "RULES_CONTRACT_UNVERIFIED");
+    assert.equal(checkContractRecord({ proof: {}, gitSha: "abc123", rulesHash: hash }).code, "RULES_CONTRACT_UNVERIFIED");
+  });
+});
+
+describe("demo recette before restrictive Rules", () => {
+  const verifiedAt = { toMillis: () => Date.parse("2026-09-26T14:00:00Z") };
+  const createdAt = "2026-09-26T14:01:00Z";
+  const completedAt = "2026-09-26T14:05:00Z";
+  const receipt = { saleProposalId: "sale_1234", exchangeProposalId: "exchange_1234" };
+  const saleProposal = { status: "completed", deliveryId: "sale_delivery", currencyCode: "GHS",
+    createdAt, completedAt, details: { type: "purchase", totalPrice: 31 } };
+  const saleDelivery = { id: "sale_delivery", proposalId: "sale_1234", status: "delivered",
+    courierId: "courier_1234", currency: "GHS", courierFee: 6, createdAt, completedAt };
+  const saleLedger = [
+    { type: "exchange_delivery_payment", deliveryId: "sale_delivery", proposalId: "sale_1234", currency: "GHS", totalAmount: 31 },
+    { type: "courier_payment", deliveryId: "sale_delivery", userId: "courier_1234", currency: "GHS", amount: 6 },
+  ];
+  const exchangeProposal = { status: "completed", deliveryId: "exchange_delivery", currencyCode: "GHS",
+    fromPharmacyId: "buyer_1234", toPharmacyId: "seller_1234", createdAt, completedAt,
+    details: { type: "exchange" } };
+  const exchangeDelivery = {
+    id: "exchange_delivery", proposalId: "exchange_1234", status: "delivered", courierId: "courier_1234",
+    currency: "GHS", courierFee: 6, createdAt, completedAt,
+    stockTransit: { version: 1, outbound: { state: "received_pending" }, return: { state: "received_pending" } },
+    sandboxJourney: { outboundPhase: "delivered", returnPhase: "return_delivered",
+      updatedBy: "courier_1234", updatedAt: completedAt },
+  };
+  const exchangeLedger = [
+    { type: "courier_fee", userId: "buyer_1234", amount: 3, amountMinor: 300, currency: "GHS", currencyCode: "GHS",
+      from: "held", deliveryId: "exchange_delivery", proposalId: "exchange_1234", courierId: "courier_1234" },
+    { type: "courier_fee", userId: "seller_1234", amount: 3, amountMinor: 300, currency: "GHS", currencyCode: "GHS",
+      from: "held", deliveryId: "exchange_delivery", proposalId: "exchange_1234", courierId: "courier_1234" },
+    { type: "courier_payment", userId: "courier_1234", amount: 6, amountMinor: 600,
+      currency: "GHS", currencyCode: "GHS", deliveryId: "exchange_delivery", proposalId: "exchange_1234" },
+  ];
+  const base = { receipt, verifiedAt, saleProposal, saleDelivery, saleLedger,
+    exchangeProposal, exchangeDelivery, exchangeLedger };
+  test("accepts linked, completed sale and round-trip exchange", () => {
+    assert.equal(checkDemoRecette(base).ok, true);
+  });
+  test("refuses missing or mismatched IDs and an undelivered return", () => {
+    assert.equal(checkDemoRecette({ ...base, receipt: null }).code, "DEMO_RECETTE_MISSING");
+    assert.equal(checkDemoRecette({ ...base, saleDelivery: { ...saleDelivery, proposalId: "other" } }).code, "SALE_RECETTE_INCOMPLETE");
+    assert.equal(checkDemoRecette({ ...base, exchangeDelivery: { ...exchangeDelivery, stockTransit: { ...exchangeDelivery.stockTransit, return: { state: "in_transit" } } } }).code, "EXCHANGE_RECETTE_INCOMPLETE");
+  });
+  test("refuses old cases, missing courier, wrong currency and unbalanced ledger", () => {
+    assert.equal(checkDemoRecette({ ...base, saleProposal: { ...saleProposal, createdAt: "2026-09-25T12:00:00Z" } }).code,
+      "SALE_RECETTE_INCOMPLETE");
+    assert.equal(checkDemoRecette({ ...base, saleDelivery: { ...saleDelivery, courierId: null } }).code,
+      "SALE_RECETTE_INCOMPLETE");
+    assert.equal(checkDemoRecette({ ...base, saleLedger: saleLedger.map((row) => ({ ...row, currency: "XAF" })) }).code,
+      "SALE_LEDGER_INCOMPLETE");
+    assert.equal(checkDemoRecette({ ...base, exchangeLedger: exchangeLedger.map((row) =>
+      row.type === "courier_fee" ? { ...row, amountMinor: 200 } : row) }).code,
+      "EXCHANGE_LEDGER_INCOMPLETE");
+    assert.equal(checkDemoRecette({ ...base, exchangeDelivery: { ...exchangeDelivery,
+      sandboxJourney: { ...exchangeDelivery.sandboxJourney, updatedAt: undefined } } }).code,
+      "EXCHANGE_RECETTE_INCOMPLETE");
   });
 });
 
@@ -782,45 +951,12 @@ describe("REQ-A-06 — required tools are per phase", () => {
     // that can legitimately run this phase.
     assert.equal(checkRequiredTools("preflight", { node: "1", npm: "1", java: "1" }).ok, true);
   });
-  test("expand still requires flutter", () => {
-    assert.match(checkRequiredTools("expand", { node: "1", npm: "1" }).message, /flutter/);
-  });
-});
-
-describe("REQ-A-07 — a closed phase must never advertise a bypass", () => {
-  const verdict = phaseNotImplementedVerdict("expand");
-
-  test("carries the stable refusal code", () => {
-    assert.equal(verdict.code, "PHASE_NOT_IMPLEMENTED");
-    assert.equal(verdict.ok, false);
-  });
-
-  test("states that the phase is closed", () => {
-    assert.match(verdict.message, /CLOSED/);
-    assert.match(verdict.message, /not wired yet/);
-  });
-
-  test("names no tool the operator could reach for instead", () => {
-    // The whole point. Two earlier attempts to remove this recommendation
-    // never reached the file, and a visual review passed both times.
-    for (const forbidden of [/firebase deploy/i, /Firebase CLI/i, /gcloud/i]) {
-      assert.equal(forbidden.test(verdict.message), false, `mentions ${forbidden}`);
+  test("remote phases repeat Rules, and expand requires a web build tool", () => {
+    for (const phase of ["contract", "verify"]) {
+      assert.match(checkRequiredTools(phase, { node: "1", npm: "1" }).message, /java/);
+      assert.equal(checkRequiredTools(phase, { node: "1", npm: "1", java: "1" }).ok, true);
     }
-  });
-
-  test("suggests no workaround phrasing", () => {
-    for (const forbidden of [/meanwhile/i, /instead/i, /in the meantime/i,
-                             /you can still/i, /workaround/i]) {
-      assert.equal(forbidden.test(verdict.message), false, `suggests ${forbidden}`);
-    }
-  });
-
-  test("points at the audited manual procedure", () => {
-    assert.match(verdict.message, /manual procedure/);
-    assert.match(verdict.message, /audited/);
-  });
-
-  test("names the phase it refused", () => {
-    assert.match(phaseNotImplementedVerdict("contract").message, /'contract'/);
+    assert.match(checkRequiredTools("expand", { node: "1", npm: "1", java: "1" }).message, /flutter/);
+    assert.equal(checkRequiredTools("expand", { node: "1", npm: "1", java: "1", flutter: "1" }).ok, true);
   });
 });
