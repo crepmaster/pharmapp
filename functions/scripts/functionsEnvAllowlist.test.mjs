@@ -75,7 +75,11 @@ describe("L6 — the check bites (planted content, same reader, same decision)",
     ["staging", ".env.mediexchange-staging", "SANDBOX_ENABLED=true\nFUNCTIONS_EMULATOR=true\n", "ENV_FORBIDDEN_KEY"],
     ["staging", ".env.mediexchange-staging", "# emptied\n", "ENV_REQUIRED_MISSING"],
     ["staging", ".env", "SANDBOX_ENABLED=true\n", "ENV_GENERIC_FILE_KEY"],
-    ["prod", ".env.prod", "FUNCTIONS_EMULATOR=true\n", "ENV_FORBIDDEN_KEY"],
+    ["prod", ".env", "FUNCTIONS_EMULATOR=true\n", "ENV_FORBIDDEN_KEY"],
+    // The alias file next to the tracked project file: firebase-tools would
+    // refuse it mid-deploy, the check refuses it first.
+    ["prod", ".env.prod", "# alias file\n", "ENV_AMBIGUOUS_PROJECT_FILES"],
+    ["staging", ".env.staging", "SANDBOX_ENABLED=true\n", "ENV_AMBIGUOUS_PROJECT_FILES"],
   ];
   for (const [name, file, text, code] of cases) {
     test(`${name}: ${file} = ${JSON.stringify(text)} → ${code}`, () => {
