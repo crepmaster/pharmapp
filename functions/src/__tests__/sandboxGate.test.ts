@@ -7,14 +7,16 @@
  *     SANDBOX_ENABLED=true.
  *   - Project id is resolved from GCLOUD_PROJECT with GOOGLE_CLOUD_PROJECT
  *     as fallback (covers both gen1 and gen2 Cloud Functions runtimes).
- *   - FUNCTIONS_EMULATOR=true is always allowed (unit tests + local dev).
+ *   - Step-3 contract L7: the ONLY activation condition is
+ *     SANDBOX_ENABLED=true AND project id in the exact allowlist
+ *     ["mediexchange-staging", "demo-pharmapp"]. FUNCTIONS_EMULATOR activates
+ *     nothing, and no `demo-*` wildcard exists.
  */
 import { jest } from "@jest/globals";
 import {
   SANDBOX_ACCOUNT_PATTERNS,
   SANDBOX_ALLOWED_PROJECT_IDS,
   assertSandboxAllowedForProject,
-  isFunctionsEmulator,
   isSandboxAccountEmail,
   isSandboxDemoCaller,
   isSandboxEnabled,
@@ -44,19 +46,63 @@ afterEach(() => {
 // ---------------------------------------------------------------------------
 
 describe("isSandboxEnabled", () => {
-  test("true only when SANDBOX_ENABLED='true' (strict string match)", () => {
-    process.env.SANDBOX_ENABLED = "true";
-    expect(isSandboxEnabled()).toBe(true);
+  beforeEach(() => {
+    delete process.env.FUNCTIONS_EMULATOR;
+    delete process.env.GOOGLE_CLOUD_PROJECT;
   });
 
+  test.each(["mediexchange-staging", "demo-pharmapp"])(
+    "true when SANDBOX_ENABLED='true' on allowed project %s",
+    (projectId) => {
+      process.env.SANDBOX_ENABLED = "true";
+      process.env.GCLOUD_PROJECT = projectId;
+      expect(isSandboxEnabled()).toBe(true);
+    }
+  );
+
   test.each(["false", "1", "TRUE", "yes", "", undefined])(
-    "false when SANDBOX_ENABLED=%p",
+    "false when SANDBOX_ENABLED=%p (even on the staging project)",
     (raw) => {
+      process.env.GCLOUD_PROJECT = "mediexchange-staging";
       if (raw === undefined) delete process.env.SANDBOX_ENABLED;
       else process.env.SANDBOX_ENABLED = raw;
       expect(isSandboxEnabled()).toBe(false);
     }
   );
+
+  test.each([
+    ["mediexchange", "prod"],
+    ["demo-other", "no demo-* wildcard"],
+    ["mediexchange-staging-2", "exact match only"],
+  ])("false when SANDBOX_ENABLED='true' on %s (%s)", (projectId) => {
+    process.env.SANDBOX_ENABLED = "true";
+    process.env.GCLOUD_PROJECT = projectId;
+    expect(isSandboxEnabled()).toBe(false);
+  });
+
+  test("false when SANDBOX_ENABLED='true' and project id is absent", () => {
+    process.env.SANDBOX_ENABLED = "true";
+    delete process.env.GCLOUD_PROJECT;
+    expect(isSandboxEnabled()).toBe(false);
+  });
+
+  test("FUNCTIONS_EMULATOR='true' alone activates nothing, on any project", () => {
+    delete process.env.SANDBOX_ENABLED;
+    process.env.FUNCTIONS_EMULATOR = "true";
+    for (const p of ["mediexchange", "mediexchange-staging", "demo-pharmapp"]) {
+      process.env.GCLOUD_PROJECT = p;
+      expect(isSandboxEnabled()).toBe(false);
+    }
+  });
+
+  test("FUNCTIONS_EMULATOR='true' does not rescue a prod/unknown project", () => {
+    process.env.SANDBOX_ENABLED = "true";
+    process.env.FUNCTIONS_EMULATOR = "true";
+    process.env.GCLOUD_PROJECT = "mediexchange";
+    expect(isSandboxEnabled()).toBe(false);
+    delete process.env.GCLOUD_PROJECT;
+    expect(isSandboxEnabled()).toBe(false);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -101,6 +147,16 @@ describe("isSandboxAccountEmail", () => {
 // ---------------------------------------------------------------------------
 
 describe("isSandboxDemoCaller", () => {
+  beforeEach(() => {
+    process.env.GCLOUD_PROJECT = "mediexchange-staging";
+  });
+
+  test("false on prod even with env on and a sandbox email", () => {
+    process.env.SANDBOX_ENABLED = "true";
+    process.env.GCLOUD_PROJECT = "mediexchange";
+    expect(isSandboxDemoCaller({ email: "test@promoshake.net" })).toBe(false);
+  });
+
   test("true only when env active AND email is a sandbox account", () => {
     process.env.SANDBOX_ENABLED = "true";
     expect(isSandboxDemoCaller({ email: "test@promoshake.net" })).toBe(true);
@@ -154,24 +210,6 @@ describe("resolveProjectId", () => {
 });
 
 // ---------------------------------------------------------------------------
-// isFunctionsEmulator
-// ---------------------------------------------------------------------------
-
-describe("isFunctionsEmulator", () => {
-  test("true when FUNCTIONS_EMULATOR='true'", () => {
-    process.env.FUNCTIONS_EMULATOR = "true";
-    expect(isFunctionsEmulator()).toBe(true);
-  });
-
-  test("false otherwise", () => {
-    delete process.env.FUNCTIONS_EMULATOR;
-    expect(isFunctionsEmulator()).toBe(false);
-    process.env.FUNCTIONS_EMULATOR = "1";
-    expect(isFunctionsEmulator()).toBe(false);
-  });
-});
-
-// ---------------------------------------------------------------------------
 // assertSandboxAllowedForProject — allowlist matrix (P1#2)
 // ---------------------------------------------------------------------------
 
@@ -182,11 +220,25 @@ describe("assertSandboxAllowedForProject (allowlist)", () => {
     expect(() => assertSandboxAllowedForProject()).not.toThrow();
   });
 
-  test("allowed when FUNCTIONS_EMULATOR=true (any/no project)", () => {
+  test("REFUSED when FUNCTIONS_EMULATOR=true and no project (emulator no longer bypasses)", () => {
     process.env.SANDBOX_ENABLED = "true";
     process.env.FUNCTIONS_EMULATOR = "true";
     delete process.env.GCLOUD_PROJECT;
     delete process.env.GOOGLE_CLOUD_PROJECT;
+    expect(() => assertSandboxAllowedForProject()).toThrow(/<unknown>/);
+  });
+
+  test("REFUSED when FUNCTIONS_EMULATOR=true on prod", () => {
+    process.env.SANDBOX_ENABLED = "true";
+    process.env.FUNCTIONS_EMULATOR = "true";
+    process.env.GCLOUD_PROJECT = "mediexchange";
+    expect(() => assertSandboxAllowedForProject()).toThrow(/mediexchange/);
+  });
+
+  test("allowed on the local emulator project demo-pharmapp", () => {
+    process.env.SANDBOX_ENABLED = "true";
+    delete process.env.FUNCTIONS_EMULATOR;
+    process.env.GCLOUD_PROJECT = "demo-pharmapp";
     expect(() => assertSandboxAllowedForProject()).not.toThrow();
   });
 
@@ -229,8 +281,9 @@ describe("assertSandboxAllowedForProject (allowlist)", () => {
     expect(() => assertSandboxAllowedForProject()).toThrow(/<unknown>/);
   });
 
-  test("staging project id is present in the allowlist constant", () => {
-    expect(SANDBOX_ALLOWED_PROJECT_IDS).toContain("mediexchange-staging");
-    expect(SANDBOX_ALLOWED_PROJECT_IDS).not.toContain("mediexchange");
+  test("allowlist is exactly [mediexchange-staging, demo-pharmapp]", () => {
+    expect([...SANDBOX_ALLOWED_PROJECT_IDS].sort()).toEqual(
+      ["demo-pharmapp", "mediexchange-staging"]
+    );
   });
 });

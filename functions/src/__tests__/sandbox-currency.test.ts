@@ -17,7 +17,8 @@
  */
 import { jest } from "@jest/globals";
 
-process.env.FUNCTIONS_EMULATOR = "true"; // satisfy isSandboxAllowed()
+process.env.GCLOUD_PROJECT = "demo-pharmapp"; // allowed sandbox project (contract L7)
+process.env.SANDBOX_ENABLED = "true"; // FUNCTIONS_EMULATOR alone no longer enables sandboxCredit/Debit
 
 const incrementMock = jest.fn((n: number) => ({ __op: "increment", n }));
 

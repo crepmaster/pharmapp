@@ -126,12 +126,15 @@ jest.mock("firebase-functions/logger", () => ({
 
 // ---------------------------------------------------------------------------
 // Import after mocks. assertSandboxAllowedForProject runs at module load;
-// FUNCTIONS_EMULATOR=true satisfies the allowlist (jest env has no project id).
+// GCLOUD_PROJECT=demo-pharmapp (local emulator id) satisfies the allowlist
+// (jest env has no project id; FUNCTIONS_EMULATOR no longer bypasses it).
 // ---------------------------------------------------------------------------
-process.env.FUNCTIONS_EMULATOR = "true";
+process.env.GCLOUD_PROJECT = "demo-pharmapp"; // allowed sandbox project (contract L7)
 
 import functionsTest from "firebase-functions-test";
-const testFns = functionsTest();
+// Sandbox paths require an allowed project id (contract L7); functionsTest()
+// would otherwise set GCLOUD_PROJECT to "not-a-project".
+const testFns = functionsTest({ projectId: "demo-pharmapp" });
 import {
   completeExchangeDelivery,
   validateProofImages,

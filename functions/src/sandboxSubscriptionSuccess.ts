@@ -14,7 +14,7 @@
  *   7. Write audit record to subscription_payments/
  *
  * ⚠️  SANDBOX ONLY.
- *   - Blocked in production unless FUNCTIONS_EMULATOR=true or SANDBOX_ENABLED=true.
+ *   - Active only when lib/sandboxGate isSandboxEnabled() (SANDBOX_ENABLED=true AND allowed project).
  *   - Restricted to test accounts matching SANDBOX_ACCOUNT_PATTERNS (same guard as
  *     sandboxCredit / sandboxDebit in index.ts).
  *   - Uses a simplified static plan-amount table (see SANDBOX_PLAN_AMOUNTS).
@@ -33,6 +33,7 @@ import { assertPharmacyOperatingCurrency } from "./lib/pharmacyOperatingCurrency
 import { getFirestore, FieldValue, Timestamp } from "firebase-admin/firestore";
 import * as logger from "firebase-functions/logger";
 import { creditPlatformTreasury } from "./lib/platformTreasury.js";
+import { isSandboxEnabled } from "./lib/sandboxGate.js";
 
 const db = getFirestore();
 
@@ -46,12 +47,9 @@ interface SandboxSubscriptionData {
 // SANDBOX_ACCOUNT_PATTERNS so all sandbox callables share the same policy.
 // ---------------------------------------------------------------------------
 
-/** Returns true only in the emulator or when SANDBOX_ENABLED is set. */
+/** Single sandbox policy: see lib/sandboxGate isSandboxEnabled(). */
 function isSandboxAllowed(): boolean {
-  return (
-    process.env.FUNCTIONS_EMULATOR === "true" ||
-    process.env.SANDBOX_ENABLED === "true"
-  );
+  return isSandboxEnabled();
 }
 
 /** Allowed test-account email patterns (same as index.ts). */

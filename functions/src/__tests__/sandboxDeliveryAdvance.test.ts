@@ -95,13 +95,15 @@ jest.mock("firebase-functions/logger", () => ({
 
 // SANDBOX_ENABLED must be set BEFORE importing sandboxDeliveryAdvance because
 // the module calls assertSandboxAllowedForProject() at load. The gate is a
-// no-op when SANDBOX_ENABLED is off. FUNCTIONS_EMULATOR gets us past the
+// no-op when SANDBOX_ENABLED is off. GCLOUD_PROJECT=demo-pharmapp gets us past the
 // allowlist during the test-suite load (jest runs neither in staging nor
 // with a real project id).
-process.env.FUNCTIONS_EMULATOR = "true";
+process.env.GCLOUD_PROJECT = "demo-pharmapp"; // allowed sandbox project (contract L7)
 
 import functionsTest from "firebase-functions-test";
-const testFns = functionsTest();
+// Sandbox paths require an allowed project id (contract L7); functionsTest()
+// would otherwise set GCLOUD_PROJECT to "not-a-project".
+const testFns = functionsTest({ projectId: "demo-pharmapp" });
 
 import { sandboxDeliveryAdvance } from "../sandboxDeliveryAdvance.js";
 const wrapped = testFns.wrap(sandboxDeliveryAdvance);
