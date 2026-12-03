@@ -15,10 +15,16 @@ class ActiveDeliveryScreen extends StatefulWidget {
   final Delivery delivery;
   final Stream<Map<String, dynamic>?>? deliveryStream;
 
+  /// Test seam (step 3 / L8): forces the `SANDBOX_UX` demo branch. `null`
+  /// (always, in production code) means the build flag [kSandboxUx].
+  @visibleForTesting
+  final bool? sandboxUxOverride;
+
   const ActiveDeliveryScreen({
     super.key,
     required this.delivery,
     this.deliveryStream,
+    this.sandboxUxOverride,
   });
 
   @override
@@ -34,6 +40,10 @@ class _ActiveDeliveryScreenState extends State<ActiveDeliveryScreen> {
   Position? _currentPosition;
   bool _isTrackingLocation = false;
   Timer? _updateTimer;
+
+  /// Demo behaviour (journey controls, no QR/photo proof on physical
+  /// exchanges, stay on screen after "Delivered"). Staging only.
+  bool get _sandboxUx => widget.sandboxUxOverride ?? kSandboxUx;
 
   @override
   void initState() {
@@ -169,9 +179,9 @@ class _ActiveDeliveryScreenState extends State<ActiveDeliveryScreen> {
 
             // Progress indicators
             if (!_physicalExchange) _buildProgressCard(),
-            // Staging only: tappable steps so a demo can advance the delivery
-            // without GPS or QR. Tree-shaken out of prod builds.
-            if (kUseStaging) ...[
+            // SANDBOX_UX only: tappable steps so a demo can advance the
+            // delivery without GPS or QR.
+            if (_sandboxUx) ...[
               const SizedBox(height: 16),
               CourierJourneyControls(
                 deliveryId: widget.delivery.id,
@@ -518,7 +528,7 @@ class _ActiveDeliveryScreenState extends State<ActiveDeliveryScreen> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        if (!(kUseStaging && (!_deliveryLoaded || _physicalExchange)) &&
+        if (!(_sandboxUx && (!_deliveryLoaded || _physicalExchange)) &&
             currentStep == 0) // En route to pickup
           Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -565,7 +575,7 @@ class _ActiveDeliveryScreenState extends State<ActiveDeliveryScreen> {
             ],
           ),
 
-        if (!(kUseStaging && (!_deliveryLoaded || _physicalExchange)) &&
+        if (!(_sandboxUx && (!_deliveryLoaded || _physicalExchange)) &&
             currentStep == 2) // En route to delivery
           Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -694,7 +704,7 @@ class _ActiveDeliveryScreenState extends State<ActiveDeliveryScreen> {
         );
 
         // If delivered, stop location tracking and go back
-        if (status == DeliveryStatus.delivered && !kUseStaging) {
+        if (status == DeliveryStatus.delivered && !_sandboxUx) {
           _stopLocationTracking();
           Navigator.pop(context);
         }

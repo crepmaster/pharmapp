@@ -7,6 +7,7 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:pharmapp_shared/pharmapp_shared.dart';
+import 'package:pharmapp_shared/config/firebase_init_config.dart';
 import '../../blocs/unified_auth_bloc.dart';
 import '../../navigation/role_router.dart';
 import 'sandbox_testing_screen.dart';
@@ -1095,7 +1096,9 @@ class _TopUpWalletDialogState extends State<_TopUpWalletDialog> {
         final result = await callable.call<Map<String, dynamic>>({
           'amount': amount,
           'currency': _walletCurrency,
-          'callbackUrl': 'https://app-mediexchange.web.app',
+          // Derived from the build's project id (L8): staging returns to
+          // the staging app, prod to `app-mediexchange`.
+          'callbackUrl': appHostingOriginFor(kPharmappFirebaseProjectId),
         });
 
         // Staging sandbox short-circuit. When the backend ran in sandbox

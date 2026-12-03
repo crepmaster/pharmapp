@@ -2,36 +2,29 @@ import 'dart:convert';
 import 'package:http/http.dart' as http;
 import 'package:firebase_auth/firebase_auth.dart';
 import '../config/build_flags.dart';
+import '../config/firebase_init_config.dart';
 
 /// Reusable authenticated HTTP client for all PharmApp services.
 /// Injects Firebase ID token as Bearer header on every request.
 class AuthenticatedHttpService {
   static final FirebaseAuth _auth = FirebaseAuth.instance;
 
-  // Cloud Functions HTTP base URL. Gated by the shared `kUseEmulator` /
-  // `kUseStaging` build flags from `pharmapp_shared/config/build_flags.dart`
-  // (single source of truth). Tree-shaking elides the unused branches on
-  // prod builds because the flags are compile-time constants.
-  //
-  // Priority : emulator > staging > prod. Only the `*_PROJECT_ID` /
-  // `EMULATOR_*` env vars stay declared locally because they are getter-
-  // specific formatters, not gates.
-  static const String _emulatorProjectId =
-      String.fromEnvironment('FIREBASE_PROJECT_ID', defaultValue: 'demo-pharmapp');
-  static const String _emulatorHost =
-      String.fromEnvironment('EMULATOR_HOST', defaultValue: 'localhost');
+  // Cloud Functions HTTP base URL, DERIVED from the project id of the build
+  // (`PHARMAPP_FIREBASE_PROJECT_ID`, the same define that initialises
+  // Firebase — step 3 / L8). No hardcoded prod/staging constant: the same
+  // code serves both. Emulator branch unchanged in shape
+  // (`http://<host>:<port>/<projectId>/europe-west1`). An empty project id
+  // throws `FirebaseInitConfigError` instead of guessing a project.
   static const String _emulatorFunctionsPort =
       String.fromEnvironment('EMULATOR_FUNCTIONS_PORT', defaultValue: '5001');
-  static const String _stagingProjectId = String.fromEnvironment(
-      'STAGING_PROJECT_ID',
-      defaultValue: 'mediexchange-staging');
 
   /// Base URL for Cloud Functions (europe-west1).
-  static String get functionsBaseUrl => kUseEmulator
-      ? 'http://$_emulatorHost:$_emulatorFunctionsPort/$_emulatorProjectId/europe-west1'
-      : kUseStaging
-          ? 'https://europe-west1-$_stagingProjectId.cloudfunctions.net'
-          : 'https://europe-west1-mediexchange.cloudfunctions.net';
+  static String get functionsBaseUrl => functionsBaseUrlFor(
+        useEmulator: kUseEmulator,
+        projectId: kPharmappFirebaseProjectId,
+        emulatorHost: kEmulatorHost,
+        emulatorFunctionsPort: _emulatorFunctionsPort,
+      );
 
   /// Returns JSON headers with Bearer token (if user is authenticated).
   static Future<Map<String, String>> authJsonHeaders() async {
