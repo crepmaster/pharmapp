@@ -233,7 +233,7 @@ export function planInvocation(argv) {
         `Refusing '${mode}'. This wrapper exposes a closed set of ` +
         `non-mutating capabilities (${Object.keys(MODES).join(", ")}) so that ` +
         `no versioned script can trigger a deployment. Deployments go through ` +
-        `\`npm run deploy:staging\`.`,
+        `\`npm run deploy -- <phase> --project=<id>\`.`,
     };
   }
   if (rest.length > 0) {

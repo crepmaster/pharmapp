@@ -16,6 +16,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { PROFILES, profileForProject } from "./deployProfiles.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, "..");
@@ -36,6 +37,11 @@ const OPT = String.raw`(?:\s+--?[\w:.=\/-]+)*`;
  */
 const DEPLOY_PATTERNS = [
   new RegExp(String.raw`(?:npx\s+)?\bfirebase\b${OPT}\s+(?:deploy|hosting:channel:deploy)\b`, "i"),
+  // L9: the CLI reached by its package name or by its JavaScript entry point.
+  new RegExp(String.raw`\bnpx\s+firebase-tools\b${OPT}\s+(?:deploy|hosting:channel:deploy|functions:delete)\b`, "i"),
+  new RegExp(String.raw`\bnode\b[^\n]*\bfirebase(?:-tools)?[\w./\\-]*\.(?:m?js|cjs)\b${OPT}\s+(?:deploy|hosting:channel:deploy|functions:delete)\b`, "i"),
+  // L9: deleting a Function mutates the project outside the gate too.
+  new RegExp(String.raw`(?:npx\s+)?\bfirebase(?:-tools)?\b${OPT}\s+functions:delete\b`, "i"),
   // `firebase use` selects the project a subsequent direct deploy would hit.
   new RegExp(String.raw`(?:npx\s+)?\bfirebase\b${OPT}\s+use\b`, "i"),
   new RegExp(
@@ -65,11 +71,22 @@ function walk(root, keep) {
   return out;
 }
 
+/**
+ * The frozen step-3 contract quotes the L9 forms (`npx firebase-tools deploy`,
+ * `node …firebase.js deploy`) in order to forbid them, as the test files do.
+ * It cannot change without a new freeze by André. Narrow exemption: ONLY
+ * these two L9 patterns, ONLY in this file; every other pattern still applies
+ * to it.
+ */
+const L9_PATTERNS = new Set([DEPLOY_PATTERNS[1], DEPLOY_PATTERNS[2]]);
+const SPEC_QUOTING_L9 = path.join(REPO, "docs", "release", "CONTRACT_STEP3_DEPLOY_GHA.md");
+
 const offendersIn = (files) => {
   const bad = [];
   for (const f of files) {
     const text = normalise(fs.readFileSync(f, "utf8"));
     for (const rx of DEPLOY_PATTERNS) {
+      if (f === SPEC_QUOTING_L9 && L9_PATTERNS.has(rx)) continue;
       if (rx.test(text)) bad.push(`${path.relative(REPO, f)} :: ${rx}`);
     }
   }
@@ -130,6 +147,9 @@ describe("REQ-DEP-SURFACE-01 — no active agent can deploy", () => {
  */
 const NOT_DOCUMENTS = [
   /[\\/]node_modules[\\/]/,
+  // Agent worktrees are separate checkouts of the repository (another branch);
+  // their files are not this checkout's documents.
+  /[\\/]\.claude[\\/]worktrees[\\/]/,
   /[\\/]\.git[\\/]/,
   /[\\/]\.dart_tool[\\/]/,
   /[\\/]build[\\/]/,
@@ -183,6 +203,22 @@ describe("REQ-DEP-SURFACE-01 — no active document carries a direct deployment"
 
   test("no active document contains a literal direct-deploy command", () => {
     assert.deepEqual(offendersIn(activeDocs()), [], "an active document still carries a direct deployment");
+  });
+
+  test("the frozen contract's L9 exemption is real and narrow", () => {
+    const text = normalise(fs.readFileSync(SPEC_QUOTING_L9, "utf8"));
+    // Not vacuous: the contract really quotes the L9 forms.
+    assert.ok([...L9_PATTERNS].some((rx) => rx.test(text)), "the contract no longer quotes L9 forms; drop the exemption");
+    // Narrow: the two exempted patterns are exactly the npx / node forms.
+    assert.ok([...L9_PATTERNS].every((rx) => /firebase-tools|node/.test(rx.source)));
+    // Every other pattern still applies to the contract.
+    const copy = path.join(REPO, "docs", "release", "_contract_probe_tmp.md");
+    fs.writeFileSync(copy, "firebase deploy --only functions\n");
+    try {
+      assert.ok(offendersIn([copy]).length > 0);
+    } finally {
+      fs.rmSync(copy, { force: true });
+    }
   });
 
   test("the archive is exempt and still holds the history", () => {
@@ -333,18 +369,18 @@ describe("REQ-DEP-SURFACE-01 — the guard catches a newly added surface", () =>
   });
 });
 
-describe("REQ-PROJECT-EXPLICIT-01 — every quoted preflight names its project", () => {
+describe("REQ-PROJECT-EXPLICIT-01 — every quoted deploy invocation names its project", () => {
   /**
-   * Finds each `npm run deploy:staging …` invocation in the active docs and
-   * returns its arguments. Reading only CLAUDE.md was not enough: a doc could
-   * introduce `npm run deploy:staging -- preflight` with no project, or a
-   * different one, and stay green.
+   * Finds each `npm run deploy …` invocation (and the retired
+   * `deploy:staging` spelling, still quoted by docs until step-3 §8.6) in the
+   * active docs and returns its arguments. A doc could otherwise introduce an
+   * invocation with no project, or an unknown one, and stay green.
    */
   const invocations = () => {
     const found = [];
     for (const f of activeDocs()) {
       const text = normalise(fs.readFileSync(f, "utf8"));
-      for (const m of text.matchAll(/npm run deploy:staging([^\n`]*)/g)) {
+      for (const m of text.matchAll(/npm run deploy(?::staging)?(?![\w:-])([^\n`]*)/g)) {
         found.push({ file: path.relative(REPO, f), args: m[1].trim() });
       }
     }
@@ -360,47 +396,169 @@ describe("REQ-PROJECT-EXPLICIT-01 — every quoted preflight names its project",
     );
   });
 
-  test("each invocation names a supported phase and exactly one staging project", () => {
-    const offenders = [];
-    for (const { file, args } of invocations()) {
-      // A bare `npm run deploy:staging` with no arguments at all is a
-      // reference in prose, not a prescribed command.
-      if (args === "" || args.startsWith("`")) continue;
-
-      const projects = [...args.matchAll(/--project=([\w-]+)/g)].map((m) => m[1]);
-      if (!/(^|\s)--\s+(?:preflight|expand|contract|verify)(\s|$)/.test(args)) {
-        offenders.push(`${file}: phase is not supported → "${args}"`);
-      }
-      if (projects.length !== 1) {
-        offenders.push(`${file}: expected exactly one --project, got ${projects.length} → "${args}"`);
-      } else if (projects[0] !== "mediexchange-staging") {
-        offenders.push(`${file}: targets ${projects[0]}, not mediexchange-staging`);
-      }
-      const phases = [...args.matchAll(/(?:^|\s)(preflight|expand|contract|verify)(?=\s|$)/g)];
-      if (phases.length !== 1) offenders.push(`${file}: expected exactly one phase → "${args}"`);
+  /** Offences of one documented invocation; [] when it is well-formed. */
+  const offencesOf = ({ file, args }) => {
+    // A bare `npm run deploy` with no arguments is a reference in prose.
+    if (args === "" || args.startsWith("`") || args.startsWith("--release-lock")) return [];
+    // A syntax template (`-- <phase> --project=<id>`) is not a runnable command.
+    if (/<[a-z]+>/i.test(args)) return [];
+    const out = [];
+    const projects = [...args.matchAll(/--project=([\w-]+)/g)].map((m) => m[1]);
+    const phases = [...args.matchAll(/(?:^|\s)(preflight|expand|recette|contract|verify)(?=\s|$)/g)].map((m) => m[1]);
+    if (!/(^|\s)--\s+(?:preflight|expand|recette|contract|verify)(\s|$)/.test(args)) {
+      out.push(`${file}: phase is not supported → "${args}"`);
     }
-    assert.deepEqual(offenders, [], "a documented preflight invocation is unsafe");
+    if (phases.length !== 1) out.push(`${file}: expected exactly one phase → "${args}"`);
+    if (projects.length !== 1) {
+      out.push(`${file}: expected exactly one --project, got ${projects.length} → "${args}"`);
+    } else {
+      const profile = profileForProject(projects[0]);
+      if (!profile) out.push(`${file}: targets ${projects[0]}, which has no deployment profile`);
+      else if (phases.length === 1 && !profile.phases.includes(phases[0])) {
+        out.push(`${file}: phase ${phases[0]} does not exist for profile ${profile.name}`);
+      }
+    }
+    return out;
+  };
+
+  test("each invocation names a supported phase and exactly one profiled project", () => {
+    const offenders = invocations().flatMap(offencesOf);
+    assert.deepEqual(offenders, [], "a documented deploy invocation is unsafe");
   });
 
   test("a planted invocation without a project is caught", () => {
     const planted = path.join(REPO, "docs", "release", "_preflight_probe_tmp.md");
-    fs.writeFileSync(planted, "# probe\n\n    npm run deploy:staging -- preflight\n");
+    fs.writeFileSync(planted, "# probe\n\n    npm run deploy -- preflight\n");
     try {
       const bad = invocations().filter((i) => i.file.includes("_preflight_probe_tmp"));
       assert.equal(bad.length, 1, "discovery missed the planted invocation");
-      assert.equal(/--project=/.test(bad[0].args), false);
+      assert.ok(offencesOf(bad[0]).some((o) => /exactly one --project/.test(o)));
     } finally {
       fs.rmSync(planted, { force: true });
     }
   });
 
-  test("a planted invocation targeting production is caught", () => {
-    const planted = path.join(REPO, "docs", "release", "_preflight_prod_probe_tmp.md");
-    fs.writeFileSync(planted, "    npm run deploy:staging -- preflight --project=mediexchange\n");
+  test("a planted invocation targeting an unprofiled project is caught", () => {
+    const planted = path.join(REPO, "docs", "release", "_preflight_unknown_probe_tmp.md");
+    fs.writeFileSync(planted, "    npm run deploy -- preflight --project=nowastemed\n");
     try {
-      const bad = invocations().find((i) => i.file.includes("_preflight_prod_probe_tmp"));
-      assert.ok(bad, "discovery missed the planted production invocation");
-      assert.match(bad.args, /--project=mediexchange(?!-staging)/);
+      const bad = invocations().find((i) => i.file.includes("_preflight_unknown_probe_tmp"));
+      assert.ok(bad, "discovery missed the planted invocation");
+      assert.ok(offencesOf(bad).some((o) => /no deployment profile/.test(o)));
+    } finally {
+      fs.rmSync(planted, { force: true });
+    }
+  });
+});
+
+/**
+ * L9 — the code surfaces that run deployments: `.github/workflows/` and
+ * `scripts/`. Executable files only; the tests themselves quote the
+ * forbidden forms in order to forbid them.
+ */
+const CODE_ROOTS = [path.join(REPO, ".github", "workflows"), path.join(REPO, "scripts")];
+const isExecutable = (p) => /\.(?:m?js|cjs|ts|sh|ps1|bat|cmd|ya?ml)$/i.test(p) && !/\.test\.m?js$/i.test(p);
+const codeFiles = () => CODE_ROOTS.flatMap((root) => walk(root, isExecutable));
+const stripComments = (s) =>
+  s.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:])\/\/.*$/gm, "$1").replace(/^\s*(?:#|::|REM\b).*$/gim, "");
+
+/** The production project id as a whole identifier, never as a prefix of the staging id. */
+const PROD_ID = PROFILES.prod.projectId;
+const mentionsProd = (text) => new RegExp(String.raw`(^|[^A-Za-z0-9-])${PROD_ID}([^A-Za-z0-9-]|$)`).test(text);
+
+/** The only file allowed to name the production project: the versioned profile. */
+const PROD_ID_OWNER = path.join(REPO, "scripts", "deployProfiles.mjs");
+
+const codeOffenders = (files) => {
+  const bad = [];
+  for (const f of files) {
+    const text = normalise(stripComments(fs.readFileSync(f, "utf8")));
+    for (const rx of DEPLOY_PATTERNS) if (rx.test(text)) bad.push(`${path.relative(REPO, f)} :: ${rx}`);
+    if (f !== PROD_ID_OWNER && mentionsProd(text)) bad.push(`${path.relative(REPO, f)} :: names ${PROD_ID}`);
+  }
+  return bad;
+};
+
+/** REQ-3-GHA-10: a dispatch input interpolated into a shell line is command injection. */
+function inputInjections(file) {
+  const bad = [];
+  const lines = fs.readFileSync(file, "utf8").split(/\r?\n/);
+  let inRun = false;
+  let runIndent = -1;
+  lines.forEach((line, i) => {
+    const indent = line.match(/^\s*/)[0].length;
+    const runStart = /^(\s*)(?:-\s+)?run:\s*(.*)$/.exec(line);
+    if (runStart) {
+      inRun = true;
+      runIndent = runStart[1].length;
+      if (/\$\{\{\s*(?:inputs\.|github\.event\.inputs\.)/.test(runStart[2])) bad.push(`${path.basename(file)}:${i + 1}`);
+      return;
+    }
+    if (inRun && line.trim() !== "" && indent <= runIndent) inRun = false;
+    if (inRun && /\$\{\{\s*(?:inputs\.|github\.event\.inputs\.)/.test(line)) bad.push(`${path.basename(file)}:${i + 1}`);
+  });
+  return bad;
+}
+
+describe("L9 — workflows and scripts cannot deploy outside the gate", () => {
+  test("discovery reaches both code roots", () => {
+    const rels = codeFiles().map((p) => path.relative(REPO, p));
+    assert.ok(rels.includes(path.join(".github", "workflows", "ci.yml")), "ci.yml not discovered");
+    assert.ok(rels.includes(path.join("scripts", "deploy.mjs")), "scripts/deploy.mjs not discovered");
+    assert.ok(rels.includes(path.join("scripts", "deployProfiles.mjs")), "the profile file not discovered");
+  });
+
+  test("no workflow or script carries a direct deployment, deletion or the production id", () => {
+    assert.deepEqual(codeOffenders(codeFiles()), [], "a code surface bypasses the gate");
+  });
+
+  test("only the versioned profile names the production project", () => {
+    // The rewritten 'planted production invocation' guard (contract L9):
+    // anything targeting prod goes through scripts/deploy.mjs and the profile.
+    assert.ok(mentionsProd(fs.readFileSync(PROD_ID_OWNER, "utf8")), "the profile no longer names prod: guard is vacuous");
+    assert.equal(mentionsProd("projectId: \"mediexchange-staging\""), false, "the staging id was mistaken for prod");
+  });
+
+  test("REQ-3-GHA-10: no workflow interpolates a dispatch input into a run line", () => {
+    const bad = walk(CODE_ROOTS[0], (p) => /\.ya?ml$/i.test(p)).flatMap(inputInjections);
+    assert.deepEqual(bad, [], "a workflow input reaches a shell line");
+  });
+
+  test("a planted workflow invoking the CLI directly is caught (P9)", () => {
+    const planted = path.join(REPO, ".github", "workflows", "_surface_probe_tmp.yml");
+    fs.writeFileSync(planted, "jobs:\n  x:\n    steps:\n      - run: npx firebase-tools deploy --only functions --project=mediexchange-staging\n");
+    try {
+      const offenders = codeOffenders(codeFiles());
+      assert.ok(offenders.some((o) => o.includes("_surface_probe_tmp.yml")), `planted workflow escaped: ${JSON.stringify(offenders)}`);
+    } finally {
+      fs.rmSync(planted, { force: true });
+    }
+  });
+
+  test("a planted workflow interpolating an input into run is caught (P9)", () => {
+    const planted = path.join(REPO, ".github", "workflows", "_inject_probe_tmp.yml");
+    fs.writeFileSync(planted, [
+      "jobs:", "  x:", "    steps:",
+      "      - run: echo ok", "      - run: |", "          echo start",
+      "          npm run deploy -- ${{ inputs.phase }} --project=x",
+      "      - name: safe", "        env:", "          PHASE: ${{ inputs.phase }}",
+      "        run: npm run deploy -- \"$PHASE\"", "",
+    ].join("\n"));
+    try {
+      const bad = inputInjections(planted);
+      assert.deepEqual(bad, ["_inject_probe_tmp.yml:7"], "the injection (and only it) must be reported");
+    } finally {
+      fs.rmSync(planted, { force: true });
+    }
+  });
+
+  test("a planted script naming production or deleting a Function is caught", () => {
+    const planted = path.join(REPO, "scripts", "_prod_probe_tmp.mjs");
+    fs.writeFileSync(planted, 'run(["--project", "mediexchange"]);\nrun("node tools/deploy/node_modules/firebase-tools/lib/bin/firebase.js functions:delete fn");\n');
+    try {
+      const offenders = codeOffenders(codeFiles()).filter((o) => o.includes("_prod_probe_tmp"));
+      assert.ok(offenders.some((o) => /names mediexchange/.test(o)), "prod id escaped");
+      assert.ok(offenders.some((o) => /functions:delete/.test(o)), "functions:delete via firebase.js escaped");
     } finally {
       fs.rmSync(planted, { force: true });
     }
@@ -437,7 +595,15 @@ describe("REQ-DEP-SURFACE-01 — evasive command forms are still caught", () => 
     assert.equal(caught("Deployments go through the single supported entry point."), false);
     assert.equal(caught("décider re-add source ou `--force` delete"), false);
     assert.equal(caught("firebase apps:sdkconfig web --project=mediexchange-staging"), false);
-    assert.equal(caught("npm run deploy:staging -- preflight --project=mediexchange-staging"), false);
+    assert.equal(caught("npm run deploy -- preflight --project=mediexchange-staging"), false);
+  });
+
+  test("L9: the CLI reached by package name or entry point is caught", () => {
+    assert.ok(caught("npx firebase-tools deploy --only hosting"));
+    assert.ok(caught("npx firebase-tools --project=x functions:delete fn --force"));
+    assert.ok(caught("node tools/deploy/node_modules/firebase-tools/lib/bin/firebase.js deploy --only functions"));
+    assert.ok(caught("firebase functions:delete legacyFn --region europe-west1"));
+    assert.equal(caught("firebase functions:list --project=mediexchange-staging --json"), false);
   });
 
   test("a planted .txt with a dangerous instruction is caught", () => {

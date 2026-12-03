@@ -86,6 +86,11 @@ app.*.map.json
 !.env.example
 !**/.env.example
 
+# Step-3 contract L6: versioned Functions config, allowlisted keys only, no secret.
+# Checked by functions/scripts/functionsEnvAllowlist.test.mjs in ci.yml.
+!functions/.env.mediexchange-staging
+!functions/.env.mediexchange
+
 # Local secrets
 *.secret
 *.key

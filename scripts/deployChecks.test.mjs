@@ -10,8 +10,8 @@
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { PROFILES } from "./deployProfiles.mjs";
 import {
-  ALLOWED_PROJECT,
   PHASES,
   checkPhase,
   checkProject,
@@ -22,8 +22,7 @@ import {
   checkContractPrerequisite,
   checkRemoteFunctions,
   checkWebSdkConfig,
-  checkStagingHostingTargets,
-  checkStagingRuntimeEnv,
+  checkHostingTargets,
   checkContractRecord,
   checkDemoRecette,
   checkNoConcurrentRun,
@@ -59,16 +58,20 @@ describe("phase", () => {
   });
 });
 
-describe("project", () => {
-  test("accepts staging", () => {
-    assert.equal(checkProject(ALLOWED_PROJECT).ok, true);
+describe("project → profile (step-3 L1)", () => {
+  test("resolves each profiled project to its profile", () => {
+    assert.equal(checkProject("mediexchange-staging").profile, PROFILES.staging);
+    assert.equal(checkProject("mediexchange").profile, PROFILES.prod);
   });
-  test("refuses production explicitly", () => {
-    // The repository already contains a script hardcoded to the production
-    // project. This entry point must never become a second one.
-    const r = checkProject("mediexchange");
-    assert.equal(r.code, "PROJECT_FORBIDDEN");
+  test("refuses an unprofiled project by name, listing the known ones", () => {
+    const r = checkProject("nowastemed");
+    assert.equal(r.code, "PROFILE_UNKNOWN");
     assert.match(r.message, /mediexchange-staging/);
+  });
+  test("matches the exact id, never a prefix or a case variant", () => {
+    for (const p of ["mediexchange-staging-2", "MEDIEXCHANGE", "mediexchange ", "demo-pharmapp"]) {
+      assert.equal(checkProject(p).code, "PROFILE_UNKNOWN", p);
+    }
   });
   test("refuses a missing project rather than guessing", () => {
     assert.equal(checkProject(undefined).code, "PROJECT_MISSING");
@@ -327,7 +330,11 @@ describe("contract — a local manifest is never proof", () => {
       writtenAt: { toMillis: () => Date.parse("2026-09-26T14:00:01.000Z") },
       verifiedAt: "2026-09-26T14:00:00.000Z",
     };
-    assert.equal(checkContractPrerequisite({ phase: "contract", proof, gitSha: "abc123", functionsArtifactHash: hash }).ok, true);
+    const ok = (p) => checkContractPrerequisite({ phase: "contract", proof: p, gitSha: "abc123", functionsArtifactHash: hash, projectId: "mediexchange-staging" });
+    assert.equal(ok(proof).ok, true);
+    // The proof must name the TARGET project; no projectId at all is refused.
+    assert.equal(checkContractPrerequisite({ phase: "contract", proof, gitSha: "abc123", functionsArtifactHash: hash }).code, "CONTRACT_NEEDS_REMOTE_PROOF");
+    assert.equal(checkContractPrerequisite({ phase: "contract", proof, gitSha: "abc123", functionsArtifactHash: hash, projectId: "mediexchange" }).code, "CONTRACT_NEEDS_REMOTE_PROOF");
     for (const altered of [
       { ...proof, project: "mediexchange" },
       { ...proof, status: "pending" },
@@ -338,7 +345,7 @@ describe("contract — a local manifest is never proof", () => {
       { ...proof, verifiedAt: "invalid" },
       { ...proof, writtenAt: null },
     ]) {
-      assert.equal(checkContractPrerequisite({ phase: "contract", proof: altered, gitSha: "abc123", functionsArtifactHash: hash }).code, "CONTRACT_NEEDS_REMOTE_PROOF");
+      assert.equal(ok(altered).code, "CONTRACT_NEEDS_REMOTE_PROOF");
     }
   });
 });
@@ -349,31 +356,36 @@ describe("remote Functions inventory", () => {
   test("accepts the expected exported functions", () => {
     assert.equal(checkRemoteFunctions({
       response: { status: "success", result: [row("health"), row("createExchangeProposal")] },
-      expectedNames,
+      expectedNames, profile: PROFILES.staging,
     }).ok, true);
   });
   test("refuses a missing new callable, wrong region, or unreadable output", () => {
-    assert.equal(checkRemoteFunctions({ response: { result: [row("health")] }, expectedNames }).code, "FUNCTIONS_REMOTE_MISSING");
-    assert.equal(checkRemoteFunctions({ response: { result: [row("health"), { ...row("createExchangeProposal"), region: "us-central1" }] }, expectedNames }).code, "FUNCTIONS_REMOTE_MISSING");
-    assert.equal(checkRemoteFunctions({ response: {}, expectedNames }).code, "FUNCTIONS_REMOTE_UNREADABLE");
+    const profile = PROFILES.staging;
+    assert.equal(checkRemoteFunctions({ response: { result: [row("health")] }, expectedNames, profile }).code, "FUNCTIONS_REMOTE_MISSING");
+    assert.equal(checkRemoteFunctions({ response: { result: [row("health"), { ...row("createExchangeProposal"), region: "us-central1" }] }, expectedNames, profile }).code, "FUNCTIONS_REMOTE_MISSING");
+    assert.equal(checkRemoteFunctions({ response: {}, expectedNames, profile }).code, "FUNCTIONS_REMOTE_UNREADABLE");
   });
 });
 
-describe("staging Web SDK configuration", () => {
+describe("Web SDK configuration", () => {
   const config = { projectId: "mediexchange-staging", apiKey: "test-key", appId: "1:123:web:abc", messagingSenderId: "123" };
   const response = { result: { fileContents: `firebase.initializeApp(${JSON.stringify(config)});` } };
   test("accepts configuration issued for the selected staging app", () => {
-    assert.equal(checkWebSdkConfig({ response, apiKey: "test-key", appId: "1:123:web:abc", senderId: "123" }).ok, true);
+    assert.equal(checkWebSdkConfig({ response, apiKey: "test-key", appId: "1:123:web:abc", senderId: "123", projectId: "mediexchange-staging" }).ok, true);
+  });
+  test("refuses configuration issued by another project than the profile's", () => {
+    assert.equal(checkWebSdkConfig({ response, apiKey: "test-key", appId: "1:123:web:abc", senderId: "123", projectId: "mediexchange" }).code, "WEB_SDK_CONFIG_MISMATCH");
+    assert.equal(checkWebSdkConfig({ response, apiKey: "test-key", appId: "1:123:web:abc", senderId: "123" }).code, "WEB_SDK_CONFIG_MISMATCH");
   });
   test("refuses a production project or mismatched key without disclosing it", () => {
-    const wrong = checkWebSdkConfig({ response, apiKey: "wrong", appId: "1:123:web:abc", senderId: "123" });
+    const wrong = checkWebSdkConfig({ response, apiKey: "wrong", appId: "1:123:web:abc", senderId: "123", projectId: "mediexchange-staging" });
     assert.equal(wrong.code, "WEB_SDK_CONFIG_MISMATCH");
     assert.equal(wrong.message.includes("test-key"), false);
     assert.equal(checkWebSdkConfig({ response: { result: { fileContents: "invalid" } }, apiKey: "test-key", appId: "1:123:web:abc", senderId: "123" }).code, "WEB_SDK_CONFIG_UNREADABLE");
   });
 });
 
-describe("staging Hosting target mapping", () => {
+describe("Hosting target mapping, per profile", () => {
   const rc = { targets: { "mediexchange-staging": { hosting: {
     admin: ["mediexchange-staging-admin"], app: ["mediexchange-staging"],
   } } } };
@@ -382,22 +394,19 @@ describe("staging Hosting target mapping", () => {
     { target: "app", public: "pharmapp_unified/build/web" },
   ] };
   test("accepts both reviewed sites and build directories", () => {
-    assert.equal(checkStagingHostingTargets(rc, config).ok, true);
+    assert.equal(checkHostingTargets(rc, config, PROFILES.staging).ok, true);
   });
   test("refuses a production site or swapped build", () => {
-    assert.equal(checkStagingHostingTargets({ targets: { "mediexchange-staging": { hosting: { ...rc.targets["mediexchange-staging"].hosting, app: ["app-mediexchange"] } } } }, config).code, "HOSTING_TARGET_MISMATCH");
-    assert.equal(checkStagingHostingTargets(rc, { hosting: [...config.hosting].reverse() }).code, "HOSTING_TARGET_MISMATCH");
+    assert.equal(checkHostingTargets({ targets: { "mediexchange-staging": { hosting: { ...rc.targets["mediexchange-staging"].hosting, app: ["app-mediexchange"] } } } }, config, PROFILES.staging).code, "HOSTING_TARGET_MISMATCH");
+    assert.equal(checkHostingTargets(rc, { hosting: [...config.hosting].reverse() }, PROFILES.staging).code, "HOSTING_TARGET_MISMATCH");
   });
-});
-
-describe("staging runtime environment", () => {
-  test("requires the project-specific sandbox flag", () => {
-    assert.equal(checkStagingRuntimeEnv({ staging: "SANDBOX_ENABLED=true\n", generic: null }).ok, true);
-    assert.equal(checkStagingRuntimeEnv({ staging: null, generic: null }).code, "STAGING_ENV_MISSING");
-    assert.equal(checkStagingRuntimeEnv({ staging: "SANDBOX_ENABLED=false", generic: null }).code, "STAGING_ENV_MISSING");
-  });
-  test("refuses a competing generic sandbox flag", () => {
-    assert.equal(checkStagingRuntimeEnv({ staging: "SANDBOX_ENABLED=true", generic: "SANDBOX_ENABLED=true" }).code, "GENERIC_SANDBOX_ENV_FORBIDDEN");
+  test("the real .firebaserc and firebase.json match BOTH profiles", () => {
+    const realRc = JSON.parse(fs.readFileSync(new URL("../.firebaserc", import.meta.url), "utf8"));
+    const realConfig = JSON.parse(fs.readFileSync(new URL("../firebase.json", import.meta.url), "utf8"));
+    assert.equal(checkHostingTargets(realRc, realConfig, PROFILES.staging).ok, true);
+    assert.equal(checkHostingTargets(realRc, realConfig, PROFILES.prod).ok, true);
+    // A staging mapping is not a prod mapping.
+    assert.equal(checkHostingTargets(rc, config, PROFILES.prod).code, "HOSTING_TARGET_MISMATCH");
   });
 });
 
@@ -406,11 +415,17 @@ describe("remote Rules contract record", () => {
   const proof = { contract: { gitSha: "abc123", rulesHash: hash,
     ruleset: "projects/mediexchange-staging/rulesets/older", verifiedAt: "2026-09-26T15:00:00Z" } };
   test("accepts the Rules record for this commit and content", () => {
-    assert.equal(checkContractRecord({ proof, gitSha: "abc123", rulesHash: hash }).ok, true);
+    assert.equal(checkContractRecord({ proof, gitSha: "abc123", rulesHash: hash, projectId: "mediexchange-staging" }).ok, true);
   });
   test("refuses a record from a different Rules file or missing contract", () => {
-    assert.equal(checkContractRecord({ proof, gitSha: "abc123", rulesHash: `sha256:${"d".repeat(64)}` }).code, "RULES_CONTRACT_UNVERIFIED");
-    assert.equal(checkContractRecord({ proof: {}, gitSha: "abc123", rulesHash: hash }).code, "RULES_CONTRACT_UNVERIFIED");
+    assert.equal(checkContractRecord({ proof, gitSha: "abc123", rulesHash: `sha256:${"d".repeat(64)}`, projectId: "mediexchange-staging" }).code, "RULES_CONTRACT_UNVERIFIED");
+    assert.equal(checkContractRecord({ proof: {}, gitSha: "abc123", rulesHash: hash, projectId: "mediexchange-staging" }).code, "RULES_CONTRACT_UNVERIFIED");
+  });
+  test("refuses a ruleset of another project (prefix trap included)", () => {
+    assert.equal(checkContractRecord({ proof, gitSha: "abc123", rulesHash: hash, projectId: "mediexchange" }).code, "RULES_CONTRACT_UNVERIFIED");
+    assert.equal(checkContractRecord({ proof, gitSha: "abc123", rulesHash: hash }).code, "RULES_CONTRACT_UNVERIFIED");
+    const nested = { contract: { ...proof.contract, ruleset: "projects/mediexchange-staging/rulesets/a/b" } };
+    assert.equal(checkContractRecord({ proof: nested, gitSha: "abc123", rulesHash: hash, projectId: "mediexchange-staging" }).code, "RULES_CONTRACT_UNVERIFIED");
   });
 });
 
@@ -783,6 +798,7 @@ describe("tool version normalisation", () => {
 
 describe("manifest — a local cache that says so", () => {
   const base = {
+    projectId: "mediexchange-staging",
     phase: "preflight",
     gitSha: "abc",
     branch: "main",

@@ -82,7 +82,7 @@ const JS_ENTRY = /\.(c?js|mjs)$/i;
  * tool works on one machine and not the next.
  *
  * Its absence means the script was launched directly rather than through
- * `npm run deploy:staging`, bypassing the expected bootstrap — refused
+ * `npm run deploy`, bypassing the expected bootstrap — refused
  * rather than worked around.
  */
 export function resolveNpmRuntime(env = process.env, exists = fs.existsSync) {
@@ -91,7 +91,7 @@ export function resolveNpmRuntime(env = process.env, exists = fs.existsSync) {
     return refuse(
       "NPM_RUNTIME_UNRESOLVED",
       "npm_execpath is not set, which means this script was not launched " +
-        "through npm. Run `npm run deploy:staging -- <phase> --project=…` so " +
+        "through npm. Run `npm run deploy -- <phase> --project=…` so " +
         "the npm runtime is resolved by npm itself rather than guessed."
     );
   }
@@ -365,4 +365,35 @@ export async function runPipeline(steps, { onStep = () => {} } = {}) {
     if (!r.ok) return { ok: false, results, failure: { label: step.label, ...r } };
   }
   return { ok: true, results };
+}
+
+/**
+ * REQ-3-GHA-04 — environment handed to the Firebase CLI in remote phases.
+ *
+ * An ALLOWLIST, never `{ ...process.env }`: the GitHub OIDC request
+ * variables (ACTIONS_ID_TOKEN_REQUEST_TOKEN / _URL) and GITHUB_TOKEN are
+ * never passed, whatever else the job carries. HOME, USERPROFILE and
+ * XDG_CONFIG_HOME point at an empty directory owned by this run, so no Firebase
+ * user login stored on the machine can take precedence over the WIF
+ * credentials named by GOOGLE_APPLICATION_CREDENTIALS.
+ */
+export const FIREBASE_CHILD_ENV_ALLOWLIST = Object.freeze([
+  "PATH", "Path", "SystemRoot", "SYSTEMROOT", "windir", "ComSpec", "PATHEXT",
+  "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL",
+  "GOOGLE_APPLICATION_CREDENTIALS",
+]);
+
+export function firebaseChildEnv(parentEnv, configHome) {
+  if (typeof configHome !== "string" || configHome.length === 0) {
+    throw new TypeError("firebaseChildEnv: an isolated configHome is required");
+  }
+  const env = {};
+  for (const key of FIREBASE_CHILD_ENV_ALLOWLIST) {
+    if (typeof parentEnv?.[key] === "string") env[key] = parentEnv[key];
+  }
+  env.HOME = configHome;
+  env.USERPROFILE = configHome;
+  env.XDG_CONFIG_HOME = configHome;
+  env.CI = "true";
+  return env;
 }

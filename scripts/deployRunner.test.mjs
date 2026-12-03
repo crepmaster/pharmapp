@@ -74,7 +74,7 @@ const DEPLOY_SOURCES = [
   "deployRunner.mjs",
   "deployChecks.mjs",
   "deployLock.mjs",
-  "deploy-staging.mjs",
+  "deploy.mjs",
   "../tools/deploy/bin/firebase-emulators.mjs",
 ];
 
@@ -127,7 +127,7 @@ describe("REQ-B-EXEC-01 — CLIs run under Node, never through a Windows shim", 
     const r = resolveNpmRuntime({}, () => true);
     assert.equal(r.ok, false);
     assert.equal(r.code, "NPM_RUNTIME_UNRESOLVED");
-    assert.match(r.message, /npm run deploy:staging/);
+    assert.match(r.message, /npm run deploy(?!:)/);
   });
 
   test("a relative npm_execpath is refused", async () => {

@@ -1,0 +1,135 @@
+/**
+ * deployProfiles — the two deployment targets, as constant versioned data.
+ *
+ * Step-3 contract (docs/release/CONTRACT_STEP3_DEPLOY_GHA.md), lot L1: every
+ * constant that used to be hard-coded for staging in the deployment scripts
+ * comes from here. A profile is chosen by its exact project id; nothing is
+ * inferred, and an unknown project is refused.
+ *
+ * Changing a value in this file changes what a deployment does: it goes
+ * through CODEOWNERS review (D8/D9) like any other code.
+ */
+
+/** Phases each profile accepts (REQ-3-PHASE-01). `recette` arrives with L5. */
+const STAGING_PHASES = Object.freeze(["preflight", "expand", "contract", "verify"]);
+const PROD_PHASES = Object.freeze(["preflight", "expand", "contract", "verify"]);
+
+/** Every phase name any profile may accept, for argument validation. */
+export const ALL_PHASES = Object.freeze(["preflight", "expand", "recette", "contract", "verify"]);
+
+/**
+ * The only workflow allowed to run a non-preflight phase (REQ-3-RUN-01).
+ * A guard against mistakes, not a security boundary: WIF + D6 are.
+ */
+export const DEPLOY_WORKFLOW_REF = "crepmaster/pharmapp/.github/workflows/deploy.yml@refs/heads/main";
+
+/**
+ * REQ-3-PROMO-07 — oldest deployer commit a deployment may embed. Read from
+ * `main` by the workflow's `gate` job (L3). `null` until the first commit
+ * carrying this deployer is on `main`; the gate job must refuse while it is
+ * null.
+ */
+export const MIN_DEPLOYER_SHA = null;
+
+/** Keys a functions/.env* file may NEVER carry, whatever the profile. */
+export const FORBIDDEN_FUNCTIONS_ENV_KEYS = Object.freeze(["FUNCTIONS_EMULATOR"]);
+
+/**
+ * Dart defines that must never reach a deployed web build (REQ-3-PROD-02):
+ * the emulator switch, the legacy emulator project id and the legacy staging
+ * defines that L8 replaced with PHARMAPP_FIREBASE_*.
+ */
+export const FORBIDDEN_WEB_DEFINES = Object.freeze([
+  "USE_EMULATOR",
+  "FIREBASE_PROJECT_ID",
+  "USE_STAGING",
+  "STAGING_API_KEY",
+  "STAGING_APP_ID",
+  "STAGING_SENDER_ID",
+  "STAGING_PROJECT_ID",
+]);
+
+/** The Firebase web init defines (L8), all required, none with a default. */
+export const WEB_INIT_DEFINES = Object.freeze([
+  "PHARMAPP_FIREBASE_PROJECT_ID",
+  "PHARMAPP_FIREBASE_API_KEY",
+  "PHARMAPP_FIREBASE_APP_ID",
+  "PHARMAPP_FIREBASE_SENDER_ID",
+]);
+
+function hostingSite(name, dir, site) {
+  return Object.freeze({ name, dir, site, url: `https://${site}.web.app/` });
+}
+
+export const PROFILES = Object.freeze({
+  staging: Object.freeze({
+    name: "staging",
+    projectId: "mediexchange-staging",
+    githubEnvironment: "staging",
+    region: "europe-west1",
+    runtime: "nodejs22",
+    phases: STAGING_PHASES,
+    // Order matters: it is the order of firebase.json's `hosting` array.
+    hosting: Object.freeze([
+      hostingSite("admin", "admin_panel", "mediexchange-staging-admin"),
+      hostingSite("app", "pharmapp_unified", "mediexchange-staging"),
+    ]),
+    healthUrl: "https://europe-west1-mediexchange-staging.cloudfunctions.net/health",
+    proofDocId: "staging-functions-expand",
+    // Files firebase-tools loads for this project (`.env`, `.env.<projectId>`,
+    // `.env.<alias>` from .firebaserc), all validated (REQ-3-PROD-01).
+    functionsEnvFiles: Object.freeze([".env", ".env.mediexchange-staging", ".env.staging"]),
+    // Allowlist of keys and the exact value each must carry. A key listed
+    // here is REQUIRED in the project file; any other key is refused.
+    functionsEnv: Object.freeze({ SANDBOX_ENABLED: "true" }),
+    // The deployed Functions must report these runtime variables.
+    remoteFunctionsEnv: Object.freeze({ SANDBOX_ENABLED: "true" }),
+    // Behaviour defines (L8). SANDBOX_UX is the demo UX flag, staging only.
+    webBehaviourDefines: Object.freeze({ SANDBOX_UX: "true" }),
+    // Repository variables (D12) holding the public web config, per site.
+    webConfigEnvPrefix: Object.freeze({ app: "PHARMAPP_STAGING_APP", admin: "PHARMAPP_STAGING_ADMIN" }),
+    allowedDeletions: Object.freeze([]),
+    requiresRecette: true,
+    // Remote phases other than preflight may run for this profile.
+    remotePhasesEnabled: true,
+  }),
+  prod: Object.freeze({
+    name: "prod",
+    projectId: "mediexchange",
+    githubEnvironment: "production",
+    region: "europe-west1",
+    runtime: "nodejs22",
+    phases: PROD_PHASES,
+    hosting: Object.freeze([
+      hostingSite("admin", "admin_panel", "mediexchange-76872"),
+      hostingSite("app", "pharmapp_unified", "app-mediexchange"),
+    ]),
+    healthUrl: "https://europe-west1-mediexchange.cloudfunctions.net/health",
+    // Where the prod proof lives is a step-4 decision (contract §6.4).
+    proofDocId: null,
+    functionsEnvFiles: Object.freeze([".env", ".env.mediexchange", ".env.prod"]),
+    // Empty allowlist: SANDBOX_ENABLED (and any other key) is refused.
+    functionsEnv: Object.freeze({}),
+    // SANDBOX_ENABLED must be ABSENT from every deployed prod Function.
+    remoteFunctionsEnv: Object.freeze({ SANDBOX_ENABLED: null }),
+    webBehaviourDefines: Object.freeze({}),
+    webConfigEnvPrefix: Object.freeze({ app: "PHARMAPP_PROD_APP", admin: "PHARMAPP_PROD_ADMIN" }),
+    // REQ-3-DEL-03: empty in step 3.
+    allowedDeletions: Object.freeze([]),
+    requiresRecette: false,
+    // D5: no application or data mutation of prod in step 3, and the proof
+    // location is undecided (§6.4). expand / contract / verify refuse until
+    // step 4 flips this in a reviewed change.
+    remotePhasesEnabled: false,
+  }),
+});
+
+/** Resolves a profile by exact project id, or null. */
+export function profileForProject(projectId) {
+  return Object.values(PROFILES).find((p) => p.projectId === projectId) ?? null;
+}
+
+/** Every project id the profiles know, for cross-contamination checks. */
+export function knownProjectIds() {
+  return Object.values(PROFILES).map((p) => p.projectId);
+}
