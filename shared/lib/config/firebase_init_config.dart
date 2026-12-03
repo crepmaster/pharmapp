@@ -53,10 +53,17 @@ class FirebaseInitConfigError implements Exception {
   final List<String> missingDefines;
   final bool useEmulator;
 
-  const FirebaseInitConfigError(this.missingDefines, {required this.useEmulator});
+  /// Set when the defines are present but form a forbidden combination
+  /// (e.g. SANDBOX_UX on a project that is not a sandbox project).
+  final String? forbiddenCombination;
 
-  String get message =>
-      'Firebase configuration missing: ${missingDefines.join(', ')} '
+  const FirebaseInitConfigError(this.missingDefines,
+      {required this.useEmulator, this.forbiddenCombination});
+
+  String get message => forbiddenCombination != null
+      ? 'Forbidden build configuration: $forbiddenCombination. '
+          'This build refuses to start.'
+      : 'Firebase configuration missing: ${missingDefines.join(', ')} '
       '${missingDefines.length == 1 ? 'is' : 'are'} empty '
       '(${useEmulator ? 'emulator' : 'hosted'} build). '
       'This build refuses to start rather than fall back on another project.';
@@ -77,12 +84,27 @@ class FirebaseInitConfigError implements Exception {
 /// whitespace is treated as empty.
 FirebaseOptions resolveFirebaseOptions({
   required bool useEmulator,
+  required bool sandboxUx,
   required String projectId,
   required String apiKey,
   required String appId,
   required String senderId,
 }) {
   final pid = projectId.trim();
+  // Defence in depth (architect review L8 D2), mirroring the backend gate
+  // (L7): the deploy script already refuses these combinations, but a build
+  // made by hand must not run demo behaviour, or talk to an emulator while
+  // claiming a real project, either.
+  if (sandboxUx && pid.isNotEmpty && !isSandboxUxProject(pid)) {
+    throw FirebaseInitConfigError(const [],
+        useEmulator: useEmulator,
+        forbiddenCombination: 'SANDBOX_UX=true on project "$pid"');
+  }
+  if (useEmulator && pid.isNotEmpty && !pid.startsWith('demo-')) {
+    throw FirebaseInitConfigError(const [],
+        useEmulator: true,
+        forbiddenCombination: 'USE_EMULATOR=true on non-demo project "$pid"');
+  }
   if (useEmulator) {
     if (pid.isEmpty) {
       throw const FirebaseInitConfigError([kDefineProjectId], useEmulator: true);
@@ -115,8 +137,16 @@ FirebaseOptions resolveFirebaseOptions({
 }
 
 /// The options of THIS build, from the compile-time defines.
+/// Projects on which the demo UX (SANDBOX_UX) may run: staging and the local
+/// `demo-*` emulator projects. Same set as the backend `sandboxGate` (L7),
+/// which accepts `mediexchange-staging` and `demo-pharmapp`.
+bool isSandboxUxProject(String projectId) =>
+    projectId == 'mediexchange-staging' || projectId.startsWith('demo-');
+
+/// The options of THIS build, from the compile-time defines.
 FirebaseOptions resolveBuildFirebaseOptions() => resolveFirebaseOptions(
       useEmulator: kUseEmulator,
+      sandboxUx: kSandboxUx,
       projectId: kPharmappFirebaseProjectId,
       apiKey: kPharmappFirebaseApiKey,
       appId: kPharmappFirebaseAppId,

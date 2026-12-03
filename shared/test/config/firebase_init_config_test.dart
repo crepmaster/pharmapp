@@ -1,3 +1,6 @@
+import 'dart:convert';
+import 'dart:io';
+
 import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -11,6 +14,7 @@ import 'package:pharmapp_shared/config/page_identity.dart';
 void main() {
   FirebaseOptions resolve({
     bool useEmulator = false,
+    bool sandboxUx = false,
     String projectId = 'mediexchange-staging',
     String apiKey = 'k',
     String appId = '1:2:web:3',
@@ -18,6 +22,7 @@ void main() {
   }) =>
       resolveFirebaseOptions(
         useEmulator: useEmulator,
+        sandboxUx: sandboxUx,
         projectId: projectId,
         apiKey: apiKey,
         appId: appId,
@@ -95,6 +100,43 @@ void main() {
     });
   });
 
+  group('forbidden flag combinations (architect review L8 D2)', () {
+    test('SANDBOX_UX on prod refuses, naming the combination', () {
+      expect(
+          () => resolve(sandboxUx: true, projectId: 'mediexchange'),
+          throwsA(isA<FirebaseInitConfigError>()
+              .having((e) => e.forbiddenCombination, 'combination',
+                  contains('SANDBOX_UX'))
+              .having((e) => e.message, 'message', contains('mediexchange'))));
+    });
+    test('SANDBOX_UX on any other non-sandbox project refuses', () {
+      for (final pid in ['mediexchange-prod', 'other', 'xmediexchange-staging']) {
+        expect(() => resolve(sandboxUx: true, projectId: pid),
+            throwsA(isA<FirebaseInitConfigError>()), reason: pid);
+      }
+    });
+    test('SANDBOX_UX on staging and demo-* is allowed', () {
+      expect(resolve(sandboxUx: true).projectId, 'mediexchange-staging');
+      expect(
+          resolve(sandboxUx: true, useEmulator: true, projectId: 'demo-pharmapp')
+              .projectId,
+          'demo-pharmapp');
+    });
+    test('USE_EMULATOR on a real project refuses (staging and prod)', () {
+      for (final pid in ['mediexchange', 'mediexchange-staging']) {
+        expect(
+            () => resolve(useEmulator: true, projectId: pid),
+            throwsA(isA<FirebaseInitConfigError>()
+                .having((e) => e.forbiddenCombination, 'combination',
+                    contains('USE_EMULATOR'))),
+            reason: pid);
+      }
+    });
+    test('without the flags, prod resolves normally (the guard is not a blanket refusal)', () {
+      expect(resolve(projectId: 'mediexchange').projectId, 'mediexchange');
+    });
+  });
+
   test('build resolver refuses unless all four init defines are set', () {
     // `flutter test` normally runs without PHARMAPP_FIREBASE_*: the real
     // build entry point must refuse rather than pick any project. If ONE of
@@ -169,6 +211,20 @@ void main() {
     test('empty refuses', () {
       expect(() => appHostingOriginFor(''),
           throwsA(isA<FirebaseInitConfigError>()));
+    });
+    test('agrees with .firebaserc for every hosted project (review R1)', () {
+      final rc = File('../.firebaserc');
+      expect(rc.existsSync(), isTrue,
+          reason: '.firebaserc not found from ${Directory.current.path}');
+      final targets = (jsonDecode(rc.readAsStringSync())
+          as Map<String, dynamic>)['targets'] as Map<String, dynamic>;
+      expect(targets.keys, containsAll(['mediexchange', 'mediexchange-staging']));
+      targets.forEach((project, t) {
+        final app = ((t as Map<String, dynamic>)['hosting']
+            as Map<String, dynamic>)['app'] as List<dynamic>;
+        expect(appHostingOriginFor(project), 'https://${app.single}.web.app',
+            reason: project);
+      });
     });
   });
 

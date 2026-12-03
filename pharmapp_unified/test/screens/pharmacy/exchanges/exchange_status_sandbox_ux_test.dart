@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pharmapp_unified/screens/pharmacy/exchanges/exchange_status_screen.dart';
@@ -71,5 +73,46 @@ void main() {
       expect(find.text(DeliveryProgressNotice.prodText), findsOneWidget);
       expect(find.text(DeliveryProgressNotice.sandboxText), findsNothing);
     });
+  });
+
+  // Architect review L8 D3: the PRODUCTION path is the one without override
+  // (ExchangeStatusScreen passes none). It must follow the build flag. Run
+  // this file with and without --dart-define=SANDBOX_UX=true: only both runs
+  // together tell `?? kSandboxUx` from a hard-coded `?? false` / `?? true`.
+  group('no override follows the build flag', () {
+    const sandboxUx = bool.fromEnvironment('SANDBOX_UX');
+
+    testWidgets('DeliveryStatusDetails', (tester) async {
+      await tester.pumpWidget(host(const DeliveryStatusDetails(
+        deliveryId: 'd1',
+        deliveryData: deliveryData,
+      )));
+      expect(find.byType(DemoDeliveryActions),
+          sandboxUx ? findsOneWidget : findsNothing);
+    });
+
+    testWidgets('DeliveryProgressNotice', (tester) async {
+      await tester.pumpWidget(host(const DeliveryProgressNotice()));
+      expect(
+          find.text(sandboxUx
+              ? DeliveryProgressNotice.sandboxText
+              : DeliveryProgressNotice.prodText),
+          findsOneWidget);
+    });
+  });
+
+  test('no production code passes a sandboxUxOverride (test seam only)', () {
+    final offenders = <String>[];
+    for (final root in ['lib', '../shared/lib', '../admin_panel/lib']) {
+      final dir = Directory(root);
+      expect(dir.existsSync(), isTrue, reason: '$root not found from ${Directory.current.path}');
+      for (final f in dir.listSync(recursive: true).whereType<File>()) {
+        if (!f.path.endsWith('.dart')) continue;
+        if (RegExp(r'sandboxUxOverride\s*:').hasMatch(f.readAsStringSync())) {
+          offenders.add(f.path);
+        }
+      }
+    }
+    expect(offenders, isEmpty);
   });
 }

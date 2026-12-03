@@ -228,6 +228,23 @@ describe("P1 — profile and run-context refusals happen before anything runs", 
     assert.deepEqual(h.calls, []);
   });
 
+  test("--project=<id>=x is read whole (unknown), never truncated to <id>", async () => {
+    const h = harness();
+    assert.equal((await refusal(["preflight", "--project=mediexchange-staging=x"], h)).code, "PROFILE_UNKNOWN");
+    assert.deepEqual(h.calls, []);
+  });
+
+  test("two projects or two phases → ARGS_AMBIGUOUS, nothing called", async () => {
+    for (const argv of [
+      ["preflight", "--project=mediexchange-staging", "--project=mediexchange"],
+      ["preflight", "expand", "--project=mediexchange-staging"],
+    ]) {
+      const h = harness();
+      assert.equal((await refusal(argv, h)).code, "ARGS_AMBIGUOUS", argv.join(" "));
+      assert.deepEqual(h.calls, []);
+    }
+  });
+
   test("phase unknown to the profile → PHASE_UNKNOWN (recette arrives with L5)", async () => {
     const h = harness({ env: CI_STAGING });
     assert.equal((await refusal(["recette", "--project=mediexchange-staging"], h)).code, "PHASE_UNKNOWN");
@@ -335,6 +352,17 @@ describe("P1 — web configuration (D12, REQ-3-PROD-02)", () => {
   test("app id and sender id disagree → WEB_CONFIG_INVALID", async () => {
     const h = harness({ env: { ...CI_STAGING, ...WEB_VARS, PHARMAPP_STAGING_APP_SENDER_ID: "999" } });
     assert.equal((await refusal(["expand", "--project=mediexchange-staging"], h)).code, "WEB_CONFIG_INVALID");
+    assertNoMutation(h);
+  });
+
+  test("an API key not registered on the target project (e.g. another project's) → WEB_SDK_CONFIG_MISMATCH before any build", async () => {
+    // Architect review L8 D1: project id, defines and build-info would all say
+    // the right project; only the key is foreign. The target project's
+    // registered app config (apps:sdkconfig) is the authority.
+    const h = harness({ env: { ...CI_STAGING, ...WEB_VARS, PHARMAPP_STAGING_ADMIN_API_KEY: "AIzaForeignKeyForTestsOnly0000000000" } });
+    assert.equal((await refusal(["expand", "--project=mediexchange-staging"], h)).code, "WEB_SDK_CONFIG_MISMATCH");
+    assert.ok(h.calls.some((c) => c.startsWith("firebase apps:sdkconfig")), "the registered config was not consulted");
+    assert.equal(h.calls.some((c) => c.startsWith("flutter")), false, "a web build ran with a foreign key");
     assertNoMutation(h);
   });
 });

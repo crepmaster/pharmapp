@@ -322,15 +322,23 @@ describe("staging phase ordering", () => {
     const hosting = body.indexOf('firebaseMutation(`${site.name} Hosting`');
     const proof = body.indexOf("await store.setProof({");
     assert.ok(index >= 0 && index < functions && functions < hosting && hosting < proof);
-    assert.ok(body.indexOf("await remoteInventory()") < proof);
-    assert.ok(body.indexOf("await remoteHealth()") < proof);
-    assert.ok(body.indexOf("await remoteHosting(site, site.indexHash)") < proof);
+    // Every needle must be FOUND: an absent one (-1) would pass `< proof`
+    // vacuously (architect review, MINEUR 3).
+    for (const needle of ["await remoteInventory()", "await remoteHealth()", "await remoteHosting(site, site.indexHash)"]) {
+      const at = body.indexOf(needle);
+      assert.ok(at >= 0, `expand body does not contain: ${needle}`);
+      assert.ok(at < proof, `${needle} comes after the proof is recorded`);
+    }
   });
   test("contract reads matching remote proof before restrictive Rules", () => {
     const body = source().slice(source().indexOf("} else {\n      const proof = await remoteProof();"));
     assert.ok(body.length > 0 && body.startsWith("} else {"), "contract branch not found in deploy.mjs");
-    assert.ok(body.indexOf("await remoteProof()") < body.indexOf('firebaseMutation("Firestore Rules"'));
-    assert.ok(body.indexOf('must(checkContractPrerequisite({ phase: "contract", proof') < body.indexOf('firebaseMutation("Firestore Rules"'));
+    const rules = body.indexOf('firebaseMutation("Firestore Rules"');
+    assert.ok(rules >= 0, "contract branch does not mutate the Rules");
+    for (const needle of ["await remoteProof()", 'must(checkContractPrerequisite({ phase: "contract", proof']) {
+      const at = body.indexOf(needle);
+      assert.ok(at >= 0 && at < rules, `${needle} absent or after the Rules mutation`);
+    }
   });
 });
 

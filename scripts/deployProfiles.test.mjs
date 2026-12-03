@@ -158,11 +158,14 @@ describe("REQ-3-PROD-01 / L6 — functions env files", () => {
 
   test("refusals, each from a fixture that is otherwise valid", () => {
     const cases = [
-      [staging, { ...stagingOk, ".env.staging": "FUNCTIONS_EMULATOR=true" }, "ENV_FORBIDDEN_KEY"],
+      [staging, { ...stagingOk, ".env": "FUNCTIONS_EMULATOR=true" }, "ENV_FORBIDDEN_KEY"],
       [prod, { ".env.prod": "FUNCTIONS_EMULATOR=true" }, "ENV_FORBIDDEN_KEY"],
       [prod, { ".env.mediexchange": "SANDBOX_ENABLED=true" }, "ENV_KEY_NOT_ALLOWED"],
       [prod, { ".env.prod": "SANDBOX_ENABLED=false" }, "ENV_KEY_NOT_ALLOWED"],
-      [staging, { ...stagingOk, ".env.staging": "OTHER=1" }, "ENV_KEY_NOT_ALLOWED"],
+      [staging, { ".env.mediexchange-staging": "SANDBOX_ENABLED=true\nOTHER=1" }, "ENV_KEY_NOT_ALLOWED"],
+      [staging, { ...stagingOk, ".env.staging": "SANDBOX_ENABLED=true" }, "ENV_AMBIGUOUS_PROJECT_FILES"],
+      [staging, { ...stagingOk, ".env.staging": "" }, "ENV_AMBIGUOUS_PROJECT_FILES"],
+      [prod, { ".env.mediexchange": "", ".env.prod": "# c" }, "ENV_AMBIGUOUS_PROJECT_FILES"],
       [staging, { ".env": "SANDBOX_ENABLED=true" }, "ENV_GENERIC_FILE_KEY"],
       [staging, { ".env.mediexchange-staging": "SANDBOX_ENABLED=TRUE" }, "ENV_VALUE_MISMATCH"],
       [staging, { ".env.mediexchange-staging": "SANDBOX_ENABLED=1" }, "ENV_VALUE_MISMATCH"],
@@ -241,6 +244,21 @@ describe("REQ-3-PROD-02 / L8 — web build defines", () => {
     );
     // "mediexchange-staging" contains "mediexchange" only as a prefix: not foreign.
     assert.equal(checkWebDefines({ defines: stagingDefines, profile: staging }).ok, true);
+  });
+
+  test("another profile's Hosting site id is refused too (architect review MINEUR 4)", () => {
+    for (const v of ["https://app-mediexchange.web.app", "mediexchange-76872"]) {
+      assert.equal(
+        checkWebDefines({ defines: { ...stagingDefines, PHARMAPP_FIREBASE_API_KEY: v }, profile: staging }).code,
+        "WEB_FOREIGN_PROJECT", v
+      );
+    }
+    assert.equal(
+      checkWebDefines({ defines: { ...prodDefines, PHARMAPP_FIREBASE_API_KEY: "mediexchange-staging-admin" }, profile: prod }).code,
+      "WEB_FOREIGN_PROJECT"
+    );
+    // The profile's OWN sites are not foreign.
+    assert.equal(checkWebDefines({ defines: { ...prodDefines, PHARMAPP_FIREBASE_API_KEY: "app-mediexchange" }, profile: prod }).ok, true);
   });
 
   test("an unknown define is refused", () => {

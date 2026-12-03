@@ -5,6 +5,7 @@ import {
   FORBIDDEN_WEB_DEFINES,
   WEB_INIT_DEFINES,
   knownProjectIds,
+  PROFILES,
   profileForProject,
 } from "./deployProfiles.mjs";
 
@@ -177,6 +178,19 @@ export function parseEnvFile(text, label) {
 export function checkFunctionsEnv({ files, profile }) {
   const allowed = profile.functionsEnv;
   const union = {};
+  // firebase-tools refuses to deploy when both the project-id file and the
+  // alias file exist ("Can't have both dotenv files with projectId and
+  // projectAlias", lib/functions/env.js) — and it does so during
+  // `deploy --only functions`, AFTER the indexes were mutated. Refuse here,
+  // before any mutation (architect review, MINEUR 2).
+  const [, projectFile, aliasFile] = profile.functionsEnvFiles;
+  const present = (name) => files?.[name] !== null && files?.[name] !== undefined;
+  if (present(projectFile) && present(aliasFile)) {
+    return refuse(
+      "ENV_AMBIGUOUS_PROJECT_FILES",
+      `functions/${projectFile} and functions/${aliasFile} both exist; firebase-tools refuses that. Keep only ${projectFile}.`
+    );
+  }
   for (const name of profile.functionsEnvFiles) {
     const text = files?.[name];
     if (text === null || text === undefined) continue;
@@ -200,7 +214,7 @@ export function checkFunctionsEnv({ files, profile }) {
   }
   for (const key of Object.keys(allowed)) {
     if (!Object.hasOwn(union, key)) {
-      return refuse("ENV_REQUIRED_MISSING", `Profile '${profile.name}' requires ${key}=${allowed[key]} in functions/.env.${profile.projectId}.`);
+      return refuse("ENV_REQUIRED_MISSING", `Profile '${profile.name}' requires ${key}=${allowed[key]} in functions/${projectFile} (or ${aliasFile}).`);
     }
   }
   return accept({ env: union });
@@ -244,7 +258,12 @@ export function checkWebDefines({ defines, profile }) {
       return refuse("WEB_DEFINE_MISMATCH", `Profile '${profile.name}' requires ${name}=${value}.`);
     }
   }
-  const others = knownProjectIds().filter((id) => id !== profile.projectId);
+  // Foreign identifiers: the other profiles' project ids AND Hosting site ids
+  // (e.g. `app-mediexchange`, `mediexchange-76872`), which the project-id
+  // token alone does not catch (architect review, MINEUR 4).
+  const others = Object.values(PROFILES)
+    .filter((p) => p.projectId !== profile.projectId)
+    .flatMap((p) => [p.projectId, ...p.hosting.map((site) => site.site)]);
   for (const [name, value] of Object.entries(defines)) {
     if (others.some((id) => mentionsProject(value, id))) {
       return refuse("WEB_FOREIGN_PROJECT", `Web build define ${name} names another profile's project.`);

@@ -80,6 +80,8 @@ function walk(root, keep) {
  */
 const L9_PATTERNS = new Set([DEPLOY_PATTERNS[1], DEPLOY_PATTERNS[2]]);
 const SPEC_QUOTING_L9 = path.join(REPO, "docs", "release", "CONTRACT_STEP3_DEPLOY_GHA.md");
+/** Lines of the frozen v3.2 contract (after `normalise`) that quote an L9 form. */
+const L9_CONTRACT_QUOTE_LINES = [111];
 
 const offendersIn = (files) => {
   const bad = [];
@@ -211,6 +213,14 @@ describe("REQ-DEP-SURFACE-01 — no active document carries a direct deployment"
     assert.ok([...L9_PATTERNS].some((rx) => rx.test(text)), "the contract no longer quotes L9 forms; drop the exemption");
     // Narrow: the two exempted patterns are exactly the npx / node forms.
     assert.ok([...L9_PATTERNS].every((rx) => /firebase-tools|node/.test(rx.source)));
+    // Narrow by OCCURRENCE, not only by pattern (architect review MINEUR 5):
+    // the exemption covers the quotes the frozen v3.2 contract carries, and
+    // no more. A line added to the contract that quotes an L9 form (e.g. a
+    // real `npx firebase-tools deploy … --project=<prod>`) changes this count.
+    const quoting = text.split("\n").map((line, i) => [i + 1, line])
+      .filter(([, line]) => [...L9_PATTERNS].some((rx) => rx.test(line)))
+      .map(([n]) => n);
+    assert.deepEqual(quoting, L9_CONTRACT_QUOTE_LINES, "the contract's L9 quotes changed: re-freeze or drop the exemption");
     // Every other pattern still applies to the contract.
     const copy = path.join(REPO, "docs", "release", "_contract_probe_tmp.md");
     fs.writeFileSync(copy, "firebase deploy --only functions\n");
@@ -401,7 +411,9 @@ describe("REQ-PROJECT-EXPLICIT-01 — every quoted deploy invocation names its p
     // A bare `npm run deploy` with no arguments is a reference in prose.
     if (args === "" || args.startsWith("`") || args.startsWith("--release-lock")) return [];
     // A syntax template (`-- <phase> --project=<id>`) is not a runnable command.
-    if (/<[a-z]+>/i.test(args)) return [];
+    // Only a WHOLE template is skipped (architect review MINEUR 5): a real
+    // invocation carrying a stray `<word>` elsewhere is still checked.
+    if (/^--\s+<phase>(?:\s+--project=(?:<id>|…))?\s*$/.test(args.trim())) return [];
     const out = [];
     const projects = [...args.matchAll(/--project=([\w-]+)/g)].map((m) => m[1]);
     const phases = [...args.matchAll(/(?:^|\s)(preflight|expand|recette|contract|verify)(?=\s|$)/g)].map((m) => m[1]);
@@ -469,12 +481,25 @@ const mentionsProd = (text) => new RegExp(String.raw`(^|[^A-Za-z0-9-])${PROD_ID}
 /** The only file allowed to name the production project: the versioned profile. */
 const PROD_ID_OWNER = path.join(REPO, "scripts", "deployProfiles.mjs");
 
+/**
+ * Architect review MINEUR 5: the shell-string patterns do not see a CLI call
+ * built as an argument ARRAY (`runFirebase(cli, ["deploy", …])`) nor a prod
+ * target reached through the profile object. Only the deployer may do either.
+ * Still a guard against mistakes; the boundary is WIF (§4).
+ */
+const DEPLOYER = path.join(REPO, "scripts", "deploy.mjs");
+const ARRAY_MUTATION = /\[\s*(["'`])(?:deploy|functions:delete|hosting:channel:deploy)\1/;
+const PROD_PROFILE_REF = /\bPROFILES\s*(?:\.\s*prod\b|\[\s*(["'`])prod\1\s*\])/;
+
 const codeOffenders = (files) => {
   const bad = [];
   for (const f of files) {
     const text = normalise(stripComments(fs.readFileSync(f, "utf8")));
-    for (const rx of DEPLOY_PATTERNS) if (rx.test(text)) bad.push(`${path.relative(REPO, f)} :: ${rx}`);
-    if (f !== PROD_ID_OWNER && mentionsProd(text)) bad.push(`${path.relative(REPO, f)} :: names ${PROD_ID}`);
+    const rel = path.relative(REPO, f);
+    for (const rx of DEPLOY_PATTERNS) if (rx.test(text)) bad.push(`${rel} :: ${rx}`);
+    if (f !== PROD_ID_OWNER && mentionsProd(text)) bad.push(`${rel} :: names ${PROD_ID}`);
+    if (f !== DEPLOYER && ARRAY_MUTATION.test(text)) bad.push(`${rel} :: mutating Firebase command as an argument array`);
+    if (f !== DEPLOYER && f !== PROD_ID_OWNER && PROD_PROFILE_REF.test(text)) bad.push(`${rel} :: reaches the prod profile`);
   }
   return bad;
 };
@@ -562,6 +587,24 @@ describe("L9 — workflows and scripts cannot deploy outside the gate", () => {
     } finally {
       fs.rmSync(planted, { force: true });
     }
+  });
+
+  test("a planted script building the CLI call as an array, or reaching the prod profile, is caught", () => {
+    // The reviewer's bypass: no shell string, no literal prod id.
+    const planted = path.join(REPO, "scripts", "_array_probe_tmp.mjs");
+    fs.writeFileSync(planted,
+      'import { PROFILES } from "./deployProfiles.mjs";\n' +
+      'await runFirebase(cli, ["deploy", "--only", "functions", "--project", PROFILES.prod.projectId]);\n' +
+      "await runFirebase(cli, ['functions:delete', 'x']);\n");
+    try {
+      const offenders = codeOffenders(codeFiles()).filter((o) => o.includes("_array_probe_tmp"));
+      assert.ok(offenders.some((o) => /argument array/.test(o)), "array-form deploy escaped");
+      assert.ok(offenders.some((o) => /prod profile/.test(o)), "PROFILES.prod escaped");
+    } finally {
+      fs.rmSync(planted, { force: true });
+    }
+    // And the probe is gone: the real tree stays clean.
+    assert.deepEqual(codeOffenders(codeFiles()), []);
   });
 });
 

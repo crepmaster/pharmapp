@@ -139,8 +139,15 @@ export async function runDeploy({ argv, deps }) {
 
   try {
     // ---- arguments and profile ------------------------------------------
-    const phase = argv.find((a) => !a.startsWith("-"));
-    const project = (argv.find((a) => a.startsWith("--project=")) ?? "").split("=")[1];
+    const phases = argv.filter((a) => !a.startsWith("-"));
+    const projects = argv.filter((a) => a.startsWith("--project="));
+    if (phases.length > 1 || projects.length > 1) {
+      fail({ code: "ARGS_AMBIGUOUS", message: "Give exactly one phase and one --project=<id>." });
+    }
+    const phase = phases[0];
+    // Everything after the first "=": `--project=a=b` is project "a=b"
+    // (unknown, refused), never "a" (architect review remark).
+    const project = projects[0]?.slice("--project=".length);
     const { profile } = must(checkProject(project));
     must(checkPhase(phase, profile));
     const { ci } = must(checkRunContext({ phase, profile, env }));
