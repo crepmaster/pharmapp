@@ -1,0 +1,150 @@
+# L4 staging : WIF, compte de déploiement, environnements GitHub
+
+> Contrat : [CONTRACT_STEP3_DEPLOY_GHA.md](CONTRACT_STEP3_DEPLOY_GHA.md) §3.1 L4, §4.1, GHA-06, P7, P8.
+> Exécutant : **André**, depuis Cloud Shell (`mediexchange-staging`) et l'interface GitHub. Aucun agent n'exécute ces commandes ; aucun ADC local.
+> Rédigé le 04/12/2026. **Brouillon : aucune commande n'a été exécutée.** Les noms de rôles et de permissions marqués « à vérifier » doivent être confirmés par la partie A avant la partie B.
+
+Rôles déduits du source de firebase-tools 15.24.0 (REQ-3-IAM-02). Les constats qui vont avec sont en fin de document. La répétition staging (P2) confirme ces rôles ; tout refus observé est consigné ici avant d'ajouter quoi que ce soit.
+
+## A. Lectures préalables (aucune mutation)
+
+Coller le résultat de chaque commande dans la PR, sans clé ni jeton.
+
+```bash
+P=mediexchange-staging
+gcloud config set project $P
+N=$(gcloud projects describe $P --format='value(projectNumber)'); echo $N
+
+# A1. Le compte App Engine existe-t-il ? (firebase-tools teste actAs dessus, constat 2)
+gcloud iam service-accounts describe $P@appspot.gserviceaccount.com 2>&1 | head -5
+
+# A2. Compte d'exécution des fonctions gen2 (constat 3)
+gcloud iam service-accounts describe $N-compute@developer.gserviceaccount.com --format='value(email,disabled)'
+gcloud projects get-iam-policy $P --flatten='bindings[].members' \
+  --filter="bindings.members:$N-compute@developer.gserviceaccount.com" --format='value(bindings.role)'
+
+# A3. Bucket des sources GCF v2 : nom réel et versionnage (deployRemoteProof.mjs:144)
+gcloud storage buckets list --format='value(name)' | grep gcf
+gcloud storage buckets describe gs://gcf-v2-sources-$N-europe-west1 --format=json | grep -i versioning
+
+# A4. Politique de nettoyage Artifact Registry (constat 6)
+gcloud artifacts repositories describe gcf-artifacts --location=europe-west1 --format=json | grep -i -A3 cleanup
+
+# A5. Secrets existants (constat 4)
+gcloud secrets list --format='value(name)'
+
+# A6. Contenu des rôles candidats (lever les « à vérifier »)
+for r in cloudfunctions.developer cloudscheduler.admin firebasehosting.admin firebaserules.admin \
+         datastore.indexAdmin datastore.user serviceusage.serviceUsageConsumer secretmanager.viewer; do
+  echo "== $r"; gcloud iam roles describe roles/$r --format='value(includedPermissions)' | tr ';' '\n' \
+    | grep -E 'getMetadata|rulesets.test|run.services|generateServiceIdentity|firebase.clients|setIamPolicy' ; done
+```
+
+Point d'arrêt : si A1 montre que le compte `@appspot` existe, voir la décision 2 ci-dessous avant B.
+
+## B. Mutations (liste fermée, §3.3 transposée à staging)
+
+### B1. Pool et fournisseur OIDC
+
+Condition REQ-3-IAM-04. Identifiants relevés par l'API GitHub le 04/12/2026 : dépôt `1043977195`, propriétaire et acteur `crepmaster` = `50635535`.
+
+```bash
+gcloud iam workload-identity-pools create github-deploy --location=global \
+  --display-name="GitHub deploy"
+
+gcloud iam workload-identity-pools providers create-oidc github --location=global \
+  --workload-identity-pool=github-deploy \
+  --issuer-uri="https://token.actions.githubusercontent.com" \
+  --attribute-mapping="google.subject=assertion.sub,attribute.environment=assertion.environment,attribute.actor_id=assertion.actor_id,attribute.run_attempt=assertion.run_attempt" \
+  --attribute-condition="assertion.repository_id == '1043977195' && assertion.repository_owner_id == '50635535' && assertion.workflow_ref == 'crepmaster/pharmapp/.github/workflows/deploy.yml@refs/heads/main' && assertion.ref == 'refs/heads/main' && assertion.event_name == 'workflow_dispatch' && assertion.environment == 'staging' && assertion.run_attempt == '1' && assertion.actor_id == '50635535'"
+```
+
+### B2. Compte de déploiement et liaison WIF
+
+```bash
+gcloud iam service-accounts create deployer-ci --display-name="GitHub Actions deployer"
+SA=deployer-ci@$P.iam.gserviceaccount.com
+
+gcloud iam service-accounts add-iam-policy-binding $SA --role=roles/iam.workloadIdentityUser \
+  --member="principalSet://iam.googleapis.com/projects/$N/locations/global/workloadIdentityPools/github-deploy/attribute.environment/staging"
+```
+
+### B3. Rôles au niveau du projet
+
+```bash
+for r in cloudfunctions.developer cloudscheduler.admin firebasehosting.admin firebaserules.admin \
+         datastore.indexAdmin datastore.user serviceusage.serviceUsageConsumer; do
+  gcloud projects add-iam-policy-binding $P --member=serviceAccount:$SA --role=roles/$r --condition=None; done
+
+# Rôle personnalisé au lieu de run.admin et firebase.viewer (bien plus larges). Permissions à vérifier en A6.
+gcloud iam roles create deployerCiExtra --project=$P --title="Deployer CI extra" --stage=GA \
+  --permissions=run.services.getIamPolicy,run.services.setIamPolicy,firebase.projects.get,firebase.clients.get,resourcemanager.projects.get
+gcloud projects add-iam-policy-binding $P --member=serviceAccount:$SA \
+  --role=projects/$P/roles/deployerCiExtra --condition=None
+```
+
+### B4. Rôles portés par une ressource
+
+```bash
+# actAs sur le compte d'exécution SEULEMENT (REQ-3-IAM-03) ; jamais au niveau du projet
+gcloud iam service-accounts add-iam-policy-binding $N-compute@developer.gserviceaccount.com \
+  --member=serviceAccount:$SA --role=roles/iam.serviceAccountUser
+# + le compte @appspot seulement selon la décision 2
+
+# Secrets : lecture des métadonnées de version, pas du contenu (validate.js:236-262)
+for s in PAYSTACK_SECRET_KEY MTN_MOMO_SUBSCRIPTION_KEY MTN_MOMO_API_USER MTN_MOMO_API_KEY \
+         ORANGE_CALLBACK_TOKEN MOMO_CALLBACK_TOKEN; do
+  gcloud secrets add-iam-policy-binding $s --member=serviceAccount:$SA --role=roles/secretmanager.viewer; done
+
+# Bucket des sources (nom confirmé en A3) : lecture objets + métadonnées du bucket
+gcloud storage buckets add-iam-policy-binding gs://gcf-v2-sources-$N-europe-west1 \
+  --member=serviceAccount:$SA --role=roles/storage.objectViewer
+gcloud storage buckets add-iam-policy-binding gs://gcf-v2-sources-$N-europe-west1 \
+  --member=serviceAccount:$SA --role=roles/storage.legacyBucketReader
+```
+
+### B5. Délibérément non accordé
+
+Chacun de ces chemins échoue bruyamment s'il se présente ; il est alors traité par André hors CI, et consigné :
+- `resourcemanager.projects.setIamPolicy` : liaisons des agents de service, nouveau type de déclencheur seulement ;
+- `secretmanager.secrets.setIamPolicy` : nouveau couple secret / compte ;
+- `serviceusage.services.enable` : activation d'API ;
+- `artifactregistry.*` : voir constat 6 ;
+- `cloudfunctions.functions.setIamPolicy` : nécessaire seulement à la **création** d'une fonction `onRequest` (constat 7).
+
+### B6. Contrôle P7
+
+```bash
+gcloud iam service-accounts keys list --iam-account=$SA --managed-by=user   # attendu : vide
+```
+
+## C. GitHub (interface web, André seul)
+
+Settings → Environments :
+1. `staging` : required reviewer **André** ; deployment branches **`main` seulement** ; `prevent_self_review` laissé décoché.
+2. Variables de l'environnement `staging` :
+   - `WIF_PROVIDER` = `projects/<N>/locations/global/workloadIdentityPools/github-deploy/providers/github` ;
+   - `WIF_SERVICE_ACCOUNT` = `deployer-ci@mediexchange-staging.iam.gserviceaccount.com`.
+3. Settings → Variables → Repository : les 12 `PHARMAPP_{STAGING,PROD}_{APP,ADMIN}_{API_KEY,APP_ID,SENDER_ID}` (D12). Les valeurs prod peuvent attendre L4 prod, mais `deploy.yml` les transmet ; vides, un build prod refuserait, pas un build staging (à confirmer au premier run).
+4. P8 : `gh api repos/crepmaster/pharmapp/environments/staging` → sortie consignée, avec `can_admins_bypass` tel quel.
+
+## D. Décisions demandées à André
+
+1. **Rôle personnalisé** `deployerCiExtra` (recommandé) ou `roles/run.admin` + `roles/firebase.viewer` (plus simples, beaucoup plus larges).
+2. **Compte `@appspot`** (si A1 le trouve) : firebase-tools refuse le deploy Functions sans `actAs` dessus. Options : (a) accorder aussi `serviceAccountUser` sur ce compte, écart écrit à IAM-03 ; (b) ne pas l'accorder et constater en P2 si le refus se produit. Recommandation : (a) pour staging, en consignant l'écart.
+3. **Artifact Registry** : ne pas accorder de lecture (avertissement seulement), et poser une fois la politique de nettoyage à la main (`firebase functions:artifacts:setpolicy --project mediexchange-staging`, commande nommée par le CLI lui-même). Recommandé.
+4. **`roles/datastore.user`** : lecture-écriture de **toute** la base, sans moyen de le réduire à `deployment_proofs`. Acceptable en staging ; pour la prod, c'est le prérequis §6.4 du contrat.
+
+## Constats issus du source (firebase-tools 15.24.0)
+
+1. `requirePermissions` avale ses refus (`lib/requirePermissions.js:19-28`) : les listes de permissions du CLI ne contrôlent rien ; seuls les appels réels échouent. Vérifié à la lecture le 04/12.
+2. `checkServiceAccountIam` teste `actAs` sur `<projet>@appspot.gserviceaccount.com` (`lib/deploy/functions/checkIam.js:31-47`) : fatal si le compte existe et refuse, ignoré s'il n'existe pas. Vérifié à la lecture.
+3. Compte d'exécution gen2 et OIDC du job Scheduler = compte compute par défaut (`lib/deploy/functions/ensure.js:28-29`, `lib/gcp/cloudscheduler.js:135-136`).
+4. Six secrets Secret Manager ; `versions/latest` lu à chaque deploy, échec fatal (`lib/deploy/functions/validate.js:236-262`).
+5. `generateServiceIdentity` (pubsub, eventarc) appelé à **chaque** deploy gen2, échec fatal (`lib/gcp/serviceusage.js:22-33`, vérifié à la lecture). **Permission requise inconnue** : `serviceUsageConsumer` pourrait ne pas suffire. Premier point à observer en P2.
+6. Artifact Registry : lecture refusée → avertissement ; accordée sans politique de nettoyage → **échec** en `--non-interactive` après le déploiement des fonctions (`lib/deploy/functions/prompts.js:182-190`, vérifié à la lecture).
+7. Création ≠ mise à jour : une nouvelle fonction exige `run.services.setIamPolicy` (invocateur) et, pour `onRequest`, `cloudfunctions.functions.setIamPolicy`. La répétition staging n'exercera probablement que la mise à jour ; le premier `expand` prod **créera** les 6 callables F-LICENSE (risque A2 du contrat).
+8. Phase `contract` : lit `exchange_proposals`, `deliveries`, `ledger` et écrit `deployment_proofs` → `datastore.user`.
+9. La phase `recette` (L5, non écrite) demandera en plus `roles/firebaseauth.viewer` (à vérifier) ou admin si elle crée des utilisateurs.
+
+Incertitudes non levées : le nom de la permission de `generateServiceIdentity` ; si l'API GCF v2 exige de l'appelant des permissions `eventarc.*` pour les déclencheurs Firestore ; la présence de `datastore.databases.getMetadata` dans les rôles retenus ; si `secretAccess` est bien sans effet en régime établi.
