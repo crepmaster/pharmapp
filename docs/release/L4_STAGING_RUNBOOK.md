@@ -128,7 +128,24 @@ Settings → Environments :
 3. Settings → Variables → Repository : les 12 `PHARMAPP_{STAGING,PROD}_{APP,ADMIN}_{API_KEY,APP_ID,SENDER_ID}` (D12). Les valeurs prod peuvent attendre L4 prod, mais `deploy.yml` les transmet ; vides, un build prod refuserait, pas un build staging (à confirmer au premier run).
 4. P8 : `gh api repos/crepmaster/pharmapp/environments/staging` → sortie consignée, avec `can_admins_bypass` tel quel.
 
-## D. Décisions demandées à André
+## D. Décisions d'André (04/12/2026)
+
+Tranchées : 1 = rôle personnalisé `deployerCiExtra` ; 2 = oui, `serviceAccountUser` aussi sur `@appspot` s'il existe, écart écrit à IAM-03 ; 3 = aucune lecture Artifact Registry pour le CI, politique de nettoyage posée une fois à la main. Le point 4 est un constat, reporté à §6.4 du contrat.
+
+Pour la décision 2, ajouter en B4 si A1 a trouvé le compte :
+
+```bash
+gcloud iam service-accounts add-iam-policy-binding $P@appspot.gserviceaccount.com \
+  --member=serviceAccount:$SA --role=roles/iam.serviceAccountUser
+```
+
+Pour la décision 3, une fois, avant P2 :
+
+```bash
+firebase functions:artifacts:setpolicy --project mediexchange-staging
+```
+
+Options présentées :
 
 1. **Rôle personnalisé** `deployerCiExtra` (recommandé) ou `roles/run.admin` + `roles/firebase.viewer` (plus simples, beaucoup plus larges).
 2. **Compte `@appspot`** (si A1 le trouve) : firebase-tools refuse le deploy Functions sans `actAs` dessus. Options : (a) accorder aussi `serviceAccountUser` sur ce compte, écart écrit à IAM-03 ; (b) ne pas l'accorder et constater en P2 si le refus se produit. Recommandation : (a) pour staging, en consignant l'écart.
