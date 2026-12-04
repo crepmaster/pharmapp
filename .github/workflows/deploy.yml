@@ -1,0 +1,281 @@
+# Controlled deployment — step-3 contract, lot L3
+# (docs/release/CONTRACT_STEP3_DEPLOY_GHA.md).
+#
+# One dispatch = one phase of one project, at one SHA. Three jobs:
+#   gate    no identity, runs no code of the deployed SHA: input validation and
+#           the deployer floor (REQ-3-PROMO-07), by git only.
+#   build   no identity, no GitHub environment: installs with scripts, runs
+#           every test, builds, hashes; uploads build/web and the build
+#           manifest (REQ-3-GHA-03).
+#   deploy  the only job with id-token: write, inside the GitHub environment of
+#           the profile (approval by André): installs with --ignore-scripts,
+#           recompiles functions/lib from its own checkout, checks it and the
+#           web artefact against the manifest, then talks to the project
+#           (REQ-3-GHA-04).
+#
+# Dispatch inputs reach shell lines through env: only, never interpolated into
+# a run: line (REQ-3-GHA-10, checked by scripts/deploySurface.test.mjs).
+#
+# This file is pushed by André: paulerenee's token has no `workflow` scope.
+
+name: deploy
+run-name: deploy ${{ inputs.project }} ${{ inputs.phase }} ${{ inputs.sha }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      project:
+        description: Firebase project
+        type: choice
+        required: true
+        options:
+          - mediexchange-staging
+          - mediexchange
+      phase:
+        description: Deployment phase
+        type: choice
+        required: true
+        options:
+          - preflight
+          - expand
+          - contract
+          - verify
+      sha:
+        description: Full 40-character commit SHA to deploy (a first-parent commit of main)
+        type: string
+        required: true
+
+# REQ-3-GHA-02. Jobs narrow this further; id-token: write only on deploy.
+permissions:
+  contents: read
+  actions: read
+  deployments: read
+
+env:
+  PROJECT: ${{ inputs.project }}
+  PHASE: ${{ inputs.phase }}
+  PHARMAPP_DEPLOY_SHA: ${{ inputs.sha }}
+  # Same expression as the deploy job's environment: (REQ-3-RUN-01). Anything
+  # that is not staging falls into production and its required approval.
+  PHARMAPP_DEPLOY_ENVIRONMENT: ${{ inputs.project == 'mediexchange-staging' && 'staging' || 'production' }}
+
+jobs:
+  gate:
+    name: gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Validate the dispatch
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$PHARMAPP_DEPLOY_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::sha must be a full 40-character lowercase commit SHA"; exit 1
+          fi
+          if [ "$REF" != "refs/heads/main" ]; then
+            echo "::error::deploy.yml runs only from main (got $REF)"; exit 1
+          fi
+
+      # The workflow's own commit, not "main" (which can move between steps).
+      - name: Checkout the workflow commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Deployer floor (REQ-3-PROMO-07)
+        run: |
+          set -euo pipefail
+          min=$(sed -n 's/^export const MIN_DEPLOYER_SHA = "\([0-9a-f]\{40\}\)";$/\1/p' scripts/deployProfiles.mjs)
+          if [ -z "$min" ]; then
+            echo "::error::MIN_DEPLOYER_SHA is not set on main; no deployment until it is"; exit 1
+          fi
+          if ! git cat-file -e "${PHARMAPP_DEPLOY_SHA}^{commit}"; then
+            echo "::error::$PHARMAPP_DEPLOY_SHA is not a commit of this repository"; exit 1
+          fi
+          if ! git merge-base --is-ancestor "$PHARMAPP_DEPLOY_SHA" "$GITHUB_SHA"; then
+            echo "::error::$PHARMAPP_DEPLOY_SHA is not an ancestor of main"; exit 1
+          fi
+          # Written to a file: `rev-list | grep -q` under pipefail fails on
+          # SIGPIPE exactly when the SHA is found.
+          git rev-list --first-parent "$GITHUB_SHA" > "$RUNNER_TEMP/first-parent"
+          if ! grep -qxF "$PHARMAPP_DEPLOY_SHA" "$RUNNER_TEMP/first-parent"; then
+            echo "::error::$PHARMAPP_DEPLOY_SHA is not a first-parent commit of main"; exit 1
+          fi
+          if ! git merge-base --is-ancestor "$min" "$PHARMAPP_DEPLOY_SHA"; then
+            echo "::error::$PHARMAPP_DEPLOY_SHA predates the deployer floor $min"; exit 1
+          fi
+          echo "deployer floor $min satisfied"
+
+  build:
+    name: build
+    needs: gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout the dispatched SHA
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+
+      # No cache anywhere in this workflow (REQ-3-GHA-01).
+      - name: Setup Node 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+
+      # The Firestore Rules suite boots the emulator, a Java process.
+      - name: Setup Java 21
+        uses: actions/setup-java@d7793b545071e98d581d3bf084a51c3213318a07 # v4.9.0
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Flutter SDK, pinned by version and checksum (REQ-3-GHA-01)
+        if: inputs.phase == 'expand'
+        env:
+          FLUTTER_VERSION: "3.35.3"
+          FLUTTER_SHA256: "791550652e29a9588815c0e3aac7cf7cd1d1d5d6a1f1631d46cb146e8a2e1a1d"
+        run: |
+          set -euo pipefail
+          archive="flutter_linux_${FLUTTER_VERSION}-stable.tar.xz"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$archive" \
+            "https://storage.googleapis.com/flutter_infra_release/releases/stable/linux/$archive"
+          echo "$FLUTTER_SHA256  $RUNNER_TEMP/$archive" | sha256sum -c -
+          tar -xJf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/flutter/bin/flutter" --disable-analytics
+          "$RUNNER_TEMP/flutter/bin/flutter" --version
+          echo "FLUTTER_ROOT=$RUNNER_TEMP/flutter" >> "$GITHUB_ENV"
+
+      - name: Build stage (no identity)
+        env:
+          # Public web configuration, repository variables (D12).
+          PHARMAPP_STAGING_APP_API_KEY: ${{ vars.PHARMAPP_STAGING_APP_API_KEY }}
+          PHARMAPP_STAGING_APP_APP_ID: ${{ vars.PHARMAPP_STAGING_APP_APP_ID }}
+          PHARMAPP_STAGING_APP_SENDER_ID: ${{ vars.PHARMAPP_STAGING_APP_SENDER_ID }}
+          PHARMAPP_STAGING_ADMIN_API_KEY: ${{ vars.PHARMAPP_STAGING_ADMIN_API_KEY }}
+          PHARMAPP_STAGING_ADMIN_APP_ID: ${{ vars.PHARMAPP_STAGING_ADMIN_APP_ID }}
+          PHARMAPP_STAGING_ADMIN_SENDER_ID: ${{ vars.PHARMAPP_STAGING_ADMIN_SENDER_ID }}
+          PHARMAPP_PROD_APP_API_KEY: ${{ vars.PHARMAPP_PROD_APP_API_KEY }}
+          PHARMAPP_PROD_APP_APP_ID: ${{ vars.PHARMAPP_PROD_APP_APP_ID }}
+          PHARMAPP_PROD_APP_SENDER_ID: ${{ vars.PHARMAPP_PROD_APP_SENDER_ID }}
+          PHARMAPP_PROD_ADMIN_API_KEY: ${{ vars.PHARMAPP_PROD_ADMIN_API_KEY }}
+          PHARMAPP_PROD_ADMIN_APP_ID: ${{ vars.PHARMAPP_PROD_ADMIN_APP_ID }}
+          PHARMAPP_PROD_ADMIN_SENDER_ID: ${{ vars.PHARMAPP_PROD_ADMIN_SENDER_ID }}
+        run: npm run deploy -- "$PHASE" --project="$PROJECT" --stage=build
+
+      # Hidden files included: the manifest lives under .deploy/, and both
+      # stages must hash the same build/web file set. functions/lib is NOT
+      # shipped: the deploy job recompiles it from its own checkout before
+      # loading any of it, and compares with the manifest.
+      - name: Upload the build artefact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: deploy-build
+          path: |
+            .deploy/build/manifest.json
+            admin_panel/build/web/
+            pharmapp_unified/build/web/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
+
+  deploy:
+    name: deploy
+    needs: [gate, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    environment: ${{ inputs.project == 'mediexchange-staging' && 'staging' || 'production' }}
+    # REQ-3-GHA-07: one group for every deployment, on this job only.
+    concurrency:
+      group: deploy
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      actions: read
+      deployments: read
+      id-token: write
+    steps:
+      # Every tracked file comes from this checkout, never from the artefact.
+      - name: Checkout the dispatched SHA
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+
+      - name: Setup Node 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+
+      # build/web and the manifest; the deployer re-hashes build/web against
+      # the manifest before any remote call.
+      - name: Download the build artefact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: deploy-build
+          path: .
+
+      # Writes gha-creds-*.json at the workspace root (git-ignored, REQ-3-GHA-09).
+      # That file holds the OIDC request token in clear (REQ-3-GHA-05).
+      - name: Authenticate to Google Cloud (WIF)
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: ${{ vars.WIF_PROVIDER }}
+          service_account: ${{ vars.WIF_SERVICE_ACCOUNT }}
+          create_credentials_file: true
+
+      # The OIDC request variables are removed from the ENVIRONMENT before npm
+      # starts; the deployer refuses to run if they are still present. This is
+      # hygiene, not containment: the credentials file above holds the same
+      # request token in clear, and it can mint OIDC tokens for ANY audience
+      # until the job ends. Anything run in this job that reads that file has
+      # that power (REQ-3-GHA-05 residual).
+      - name: Deploy stage
+        env:
+          PHARMAPP_STAGING_APP_API_KEY: ${{ vars.PHARMAPP_STAGING_APP_API_KEY }}
+          PHARMAPP_STAGING_APP_APP_ID: ${{ vars.PHARMAPP_STAGING_APP_APP_ID }}
+          PHARMAPP_STAGING_APP_SENDER_ID: ${{ vars.PHARMAPP_STAGING_APP_SENDER_ID }}
+          PHARMAPP_STAGING_ADMIN_API_KEY: ${{ vars.PHARMAPP_STAGING_ADMIN_API_KEY }}
+          PHARMAPP_STAGING_ADMIN_APP_ID: ${{ vars.PHARMAPP_STAGING_ADMIN_APP_ID }}
+          PHARMAPP_STAGING_ADMIN_SENDER_ID: ${{ vars.PHARMAPP_STAGING_ADMIN_SENDER_ID }}
+          PHARMAPP_PROD_APP_API_KEY: ${{ vars.PHARMAPP_PROD_APP_API_KEY }}
+          PHARMAPP_PROD_APP_APP_ID: ${{ vars.PHARMAPP_PROD_APP_APP_ID }}
+          PHARMAPP_PROD_APP_SENDER_ID: ${{ vars.PHARMAPP_PROD_APP_SENDER_ID }}
+          PHARMAPP_PROD_ADMIN_API_KEY: ${{ vars.PHARMAPP_PROD_ADMIN_API_KEY }}
+          PHARMAPP_PROD_ADMIN_APP_ID: ${{ vars.PHARMAPP_PROD_ADMIN_APP_ID }}
+          PHARMAPP_PROD_ADMIN_SENDER_ID: ${{ vars.PHARMAPP_PROD_ADMIN_SENDER_ID }}
+        run: >-
+          env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL -u GITHUB_TOKEN
+          npm run deploy -- "$PHASE" --project="$PROJECT" --stage=deploy
+
+      # REQ-3-PROMO-02: what this run vouches for, kept for the promotion check.
+      - name: Upload the promotion record
+        if: success()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: promotion-${{ inputs.phase }}
+          path: .deploy/promotion-*.json
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 90
+
+      # Rollback snapshot manifest only; the source archives stay in the
+      # versioned bucket. NOT REQ-3-PROD-03 yet: that requires this upload in a
+      # dedicated step BEFORE the first mutation (prod is closed, D5).
+      - name: Upload the rollback snapshot manifest
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: rollback-snapshot-${{ inputs.phase }}
+          path: .deploy/rollback-before-*/manifest.json
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 90

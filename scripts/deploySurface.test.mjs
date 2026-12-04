@@ -491,10 +491,20 @@ const DEPLOYER = path.join(REPO, "scripts", "deploy.mjs");
 const ARRAY_MUTATION = /\[\s*(["'`])(?:deploy|functions:delete|hosting:channel:deploy)\1/;
 const PROD_PROFILE_REF = /\bPROFILES\s*(?:\.\s*prod\b|\[\s*(["'`])prod\1\s*\])/;
 
+/**
+ * L3: deploy.yml's `project` input is a `choice` (REQ-3-GHA-10), so it must
+ * list the production id. Exactly ONE option line may name it; any other
+ * mention in deploy.yml (an environment expression, a hard-coded --project)
+ * is still an offence.
+ */
+const DEPLOY_WORKFLOW = path.join(REPO, ".github", "workflows", "deploy.yml");
+const PROD_CHOICE_OPTION = new RegExp(String.raw`^[ \t]*-[ \t]+${PROD_ID}[ \t]*$`, "m");
+const withoutProdChoice = (f, text) => (f === DEPLOY_WORKFLOW ? text.replace(PROD_CHOICE_OPTION, "") : text);
+
 const codeOffenders = (files) => {
   const bad = [];
   for (const f of files) {
-    const text = normalise(stripComments(fs.readFileSync(f, "utf8")));
+    const text = withoutProdChoice(f, normalise(stripComments(fs.readFileSync(f, "utf8"))));
     const rel = path.relative(REPO, f);
     for (const rx of DEPLOY_PATTERNS) if (rx.test(text)) bad.push(`${rel} :: ${rx}`);
     if (f !== PROD_ID_OWNER && mentionsProd(text)) bad.push(`${rel} :: names ${PROD_ID}`);
@@ -504,7 +514,14 @@ const codeOffenders = (files) => {
   return bad;
 };
 
-/** REQ-3-GHA-10: a dispatch input interpolated into a shell line is command injection. */
+/**
+ * REQ-3-GHA-10: a dispatch input interpolated into a shell line is command
+ * injection. Also through `env.` (deploy.yml copies the free-text `sha` input
+ * into the workflow env) and inside any expression, e.g. format() (review L3,
+ * MINEUR D). A shell line reads `"$VAR"`, never `${{ … }}` of these.
+ */
+const INPUT_INTERPOLATION = /\$\{\{(?:(?!\}\}).)*?\b(?:inputs\.|github\.event\.inputs\.|env\.)/;
+
 function inputInjections(file) {
   const bad = [];
   const lines = fs.readFileSync(file, "utf8").split(/\r?\n/);
@@ -516,11 +533,11 @@ function inputInjections(file) {
     if (runStart) {
       inRun = true;
       runIndent = runStart[1].length;
-      if (/\$\{\{\s*(?:inputs\.|github\.event\.inputs\.)/.test(runStart[2])) bad.push(`${path.basename(file)}:${i + 1}`);
+      if (INPUT_INTERPOLATION.test(runStart[2])) bad.push(`${path.basename(file)}:${i + 1}`);
       return;
     }
     if (inRun && line.trim() !== "" && indent <= runIndent) inRun = false;
-    if (inRun && /\$\{\{\s*(?:inputs\.|github\.event\.inputs\.)/.test(line)) bad.push(`${path.basename(file)}:${i + 1}`);
+    if (inRun && INPUT_INTERPOLATION.test(line)) bad.push(`${path.basename(file)}:${i + 1}`);
   });
   return bad;
 }
@@ -542,6 +559,17 @@ describe("L9 — workflows and scripts cannot deploy outside the gate", () => {
     // anything targeting prod goes through scripts/deploy.mjs and the profile.
     assert.ok(mentionsProd(fs.readFileSync(PROD_ID_OWNER, "utf8")), "the profile no longer names prod: guard is vacuous");
     assert.equal(mentionsProd("projectId: \"mediexchange-staging\""), false, "the staging id was mistaken for prod");
+  });
+
+  test("L3: deploy.yml names production once, as a choice option, and nowhere else", () => {
+    const text = normalise(stripComments(fs.readFileSync(DEPLOY_WORKFLOW, "utf8")));
+    assert.ok(PROD_CHOICE_OPTION.test(text), "deploy.yml does not offer the prod project: the exemption is vacuous");
+    assert.equal(mentionsProd(withoutProdChoice(DEPLOY_WORKFLOW, text)), false);
+    // A second mention (here, an environment chosen by naming prod) is caught.
+    const planted = text + "\n    environment: ${{ inputs.project == '" + PROD_ID + "' && 'production' }}\n";
+    assert.equal(mentionsProd(withoutProdChoice(DEPLOY_WORKFLOW, planted)), true);
+    // The exemption is deploy.yml's alone.
+    assert.equal(mentionsProd(withoutProdChoice(path.join(REPO, ".github", "workflows", "ci.yml"), text)), true);
   });
 
   test("REQ-3-GHA-10: no workflow interpolates a dispatch input into a run line", () => {
@@ -567,11 +595,14 @@ describe("L9 — workflows and scripts cannot deploy outside the gate", () => {
       "      - run: echo ok", "      - run: |", "          echo start",
       "          npm run deploy -- ${{ inputs.phase }} --project=x",
       "      - name: safe", "        env:", "          PHASE: ${{ inputs.phase }}",
-      "        run: npm run deploy -- \"$PHASE\"", "",
+      "        run: npm run deploy -- \"$PHASE\"",
+      "      - run: echo \"${{ env.PHARMAPP_DEPLOY_SHA }}\"",
+      "      - run: echo ${{ format('{0}', inputs.sha) }}", "",
     ].join("\n"));
     try {
       const bad = inputInjections(planted);
-      assert.deepEqual(bad, ["_inject_probe_tmp.yml:7"], "the injection (and only it) must be reported");
+      assert.deepEqual(bad, ["_inject_probe_tmp.yml:7", "_inject_probe_tmp.yml:12", "_inject_probe_tmp.yml:13"],
+        "the injections (and only they) must be reported");
     } finally {
       fs.rmSync(planted, { force: true });
     }

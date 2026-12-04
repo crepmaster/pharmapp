@@ -268,7 +268,8 @@ describe("REQ-C-FB-01 — the preflight installs, verifies and runs Rules, in th
     // The contract's ordering: nothing writes a success manifest if the hash
     // or the drift check refuses, and the lock is not released before either.
     const rules = at('"run", "test:rules"');
-    const hash = at("artefact = deps.hash.functions(");
+    // First occurrences are the build part's (it precedes the deploy stage).
+    const hash = at("const artefact = hashFunctionsPayload();");
     const drift = at("must(await driftVerdict())");
     const manifest = at("deps.fs.writeText(out");
     // The release call inside die() appears first in source; take the one that

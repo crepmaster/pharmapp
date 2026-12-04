@@ -14,6 +14,7 @@
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { createHash } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -35,14 +36,17 @@ const FIREBASE_VERSION = JSON.parse(realText("tools/deploy/package-lock.json"))
 
 const STAGING_ENV_FILE = "SANDBOX_ENABLED=true\n";
 
+// What deploy.yml hands each job. The build job has no id-token permission;
+// the deploy job strips the OIDC request variables with `env -u` and gets
+// GOOGLE_APPLICATION_CREDENTIALS from google-github-actions/auth.
 const CI_STAGING = {
   GITHUB_ACTIONS: "true",
   GITHUB_WORKFLOW_REF: DEPLOY_WORKFLOW_REF,
   PHARMAPP_DEPLOY_ENVIRONMENT: "staging",
   PHARMAPP_DEPLOY_SHA: SHA,
-  ACTIONS_ID_TOKEN_REQUEST_TOKEN: "must-never-reach-the-cli",
-  GITHUB_TOKEN: "must-never-reach-the-cli",
 };
+const CREDS = { GOOGLE_APPLICATION_CREDENTIALS: "/ws/gha-creds-test.json" };
+const ISOLATED_ENV = Object.freeze({ PATH: "/bin", HOME: "/isolated" });
 const WEB_VARS = {
   PHARMAPP_STAGING_APP_API_KEY: "AIzaAppKeyForTestsOnly000000000000",
   PHARMAPP_STAGING_APP_APP_ID: "1:123456:web:abc123",
@@ -78,9 +82,13 @@ function harness({
     beta: { platform: "gcfv2", region: "europe-west1", kind: "callableTrigger" } },
   branch = "main",
   headSha = SHA,
+  // Per-stage overrides of the payload hashes: { build: {...}, deploy: {...} }.
+  hashes = {},
 } = {}) {
   const calls = [];
   const mutations = [];
+  const npmEnvs = [];
+  let stageTag = "build";
   const written = new Map();
   let proof = null;
   let lockHeld = null;
@@ -129,12 +137,17 @@ function harness({
     },
     npmRuntime: () => ({ ok: true, npmCli: "/npm-cli.js" }),
     bootstrapTools: () => ({ node: "v22.0.0", npm: "10.0.0", java: "21", flutter: "/flutter" }),
-    runNpm: async (_cli, args) => { calls.push(`npm ${args.join(" ")}`); return { ok: true, stdout: "" }; },
+    runNpm: async (_cli, args, opts) => {
+      calls.push(`npm ${args.join(" ")}`);
+      npmEnvs.push({ stage: stageTag, args: args.join(" "), env: opts?.env ?? null });
+      return { ok: true, stdout: "" };
+    },
     resolveFirebaseCli: () => ({ ok: true, version: FIREBASE_VERSION, firebaseCli: "/firebase.js" }),
     runFirebase: async (_cli, args, opts) => {
       calls.push(`firebase ${args.join(" ")}`);
-      assert.equal(opts?.env?.ACTIONS_ID_TOKEN_REQUEST_TOKEN, undefined, "OIDC request token leaked to the CLI");
-      assert.equal(opts?.env?.GITHUB_TOKEN, undefined, "GITHUB_TOKEN leaked to the CLI");
+      // REQ-3-GHA-04: the CLI (and the hooks it runs) gets the isolated
+      // environment, by identity: not the job environment, not a copy of it.
+      assert.equal(opts?.env, ISOLATED_ENV, "the Firebase CLI did not get the isolated environment");
       if (MUTATING_FIREBASE_COMMANDS.includes(args[0])) mutations.push(`firebase ${args.join(" ")}`);
       if (args[0] === "functions:list") return { ok: true, stdout: firebaseInventory() };
       if (args[0] === "apps:sdkconfig") {
@@ -144,17 +157,18 @@ function harness({
       }
       return { ok: true, stdout: "" };
     },
-    firebaseEnv: () => ({ PATH: "/bin", HOME: "/isolated" }),
+    isolatedEnv: () => ISOLATED_ENV,
     flutter: {
       runtime: () => ({ root: "/flutter" }),
       run: async (_rt, args, { cwd }) => { calls.push(`flutter ${path.basename(cwd)} ${args.join(" ")}`); return { ok: true }; },
     },
     hash: {
-      functions: () => ({ hash: HASH, fileCount: 10 }),
-      directory: () => HASH,
+      functions: () => { calls.push("hash.functions"); return { hash: hashes[stageTag]?.functions ?? HASH, fileCount: 10 }; },
+      directory: () => hashes[stageTag]?.directory ?? HASH,
       file: () => INDEX_HEX,
+      text: (t) => createHash("sha256").update(t, "utf8").digest("hex"),
     },
-    exportedNames: () => EXPECTED,
+    exportedNames: () => { calls.push("exportedNames"); return EXPECTED; },
     localEndpoints: async () => { calls.push("localEndpoints"); return endpoints; },
     fetch: async (url) => {
       calls.push(`fetch ${url}`);
@@ -164,13 +178,21 @@ function harness({
         arrayBuffer: async () => new ArrayBuffer(0),
       };
     },
-    firestore: () => ({
+    // Faithful to realDeps: opening the store is recorded, and refused for a
+    // profile without a proof document (prod, contract §6.4).
+    firestore: (profile) => {
+      calls.push("firestore.open");
+      if (!profile.proofDocId) {
+        throw new DeployRefusal({ code: "PROOF_LOCATION_UNDECIDED", message: `No proof document for profile '${profile.name}'.` });
+      }
+      return {
       getProof: async () => { calls.push("firestore.getProof"); return proof; },
       setProof: async (data) => { calls.push("firestore.setProof"); mutations.push("firestore.setProof"); proof = data; },
       updateProof: async (data) => { calls.push("firestore.updateProof"); mutations.push("firestore.updateProof"); proof = { ...proof, ...data }; },
       serverTimestamp: () => ({ toMillis: () => 1 }),
       proposalWithDelivery: async () => ({ proposal: null, delivery: null, ledger: [] }),
-    }),
+      };
+    },
     remoteClient: () => ({ bucketVersioning: async () => true }),
     inspect: {
       functionSet: async (_c, names) => { calls.push(`inspect.functions ${names.join(",")}`); return names.map((name) => ({ name, revision: "r", uri: "https://x", source: { bucket: "b" }, artifactHash: HASH })); },
@@ -179,7 +201,14 @@ function harness({
       rules: async () => { calls.push("inspect.rules"); return { ruleset: "projects/mediexchange-staging/rulesets/1" }; },
     },
   };
-  return { deps, calls, mutations, written, isLocked: () => lockHeld !== null };
+  return {
+    deps, calls, mutations, written, npmEnvs,
+    isLocked: () => lockHeld !== null,
+    /** Marks the start of the next stage; later assertions read only its calls. */
+    enterStage: (tag) => { stageTag = tag; calls.push(`=== ${tag}`); },
+    /** Calls made since the last stage marker. */
+    stageCalls: () => calls.slice(calls.lastIndexOf(`=== ${stageTag}`) + 1),
+  };
 }
 
 async function refusal(argv, h) {
@@ -212,6 +241,37 @@ const AFTER_LOCK = [
   "npm --prefix functions run build", "npm --prefix functions run verify:exports", "npm --prefix functions test",
   "npm --prefix functions run test:barrier", "npm run test:deploy", "npm --prefix functions run test:rules",
 ];
+const DEPLOY_INSTALL = [
+  "lock.acquire", "npm ci --ignore-scripts --prefix functions", "npm ci --ignore-scripts --prefix tools/deploy",
+];
+
+const STAGING = "--project=mediexchange-staging";
+
+/** Runs the build job of `phase` on `h`; it must pass. */
+async function buildJob(h, phase = "expand", extraEnv = {}) {
+  h.enterStage("build");
+  h.deps.env = { ...CI_STAGING, ...WEB_VARS, ...extraEnv };
+  const r = await runDeploy({ argv: [phase, STAGING, "--stage=build"], deps: h.deps });
+  assert.equal(r.stage, "build");
+  return r;
+}
+
+/** Runs the deploy job on the SAME fake file system the build job wrote. */
+function deployJob(h, phase = "expand", extraEnv = {}) {
+  h.enterStage("deploy");
+  h.deps.env = { ...CI_STAGING, ...WEB_VARS, ...CREDS, ...extraEnv };
+  return runDeploy({ argv: [phase, STAGING, "--stage=deploy"], deps: h.deps });
+}
+
+async function deployRefusal(h, phase = "expand", extraEnv = {}) {
+  try {
+    await deployJob(h, phase, extraEnv);
+  } catch (e) {
+    if (e instanceof DeployRefusal) return e;
+    throw e;
+  }
+  assert.fail("expected the deploy stage to refuse");
+}
 
 describe("P1 — profile and run-context refusals happen before anything runs", () => {
   test("unknown project → PROFILE_UNKNOWN, nothing called", async () => {
@@ -234,12 +294,13 @@ describe("P1 — profile and run-context refusals happen before anything runs", 
     assert.deepEqual(h.calls, []);
   });
 
-  test("two projects or two phases → ARGS_AMBIGUOUS, nothing called", async () => {
+  test("two projects, two phases or two stages → ARGS_AMBIGUOUS, nothing called", async () => {
     for (const argv of [
-      ["preflight", "--project=mediexchange-staging", "--project=mediexchange"],
-      ["preflight", "expand", "--project=mediexchange-staging"],
+      ["preflight", STAGING, "--project=mediexchange"],
+      ["preflight", "expand", STAGING],
+      ["expand", STAGING, "--stage=build", "--stage=deploy"],
     ]) {
-      const h = harness();
+      const h = harness({ env: CI_STAGING });
       assert.equal((await refusal(argv, h)).code, "ARGS_AMBIGUOUS", argv.join(" "));
       assert.deepEqual(h.calls, []);
     }
@@ -247,47 +308,195 @@ describe("P1 — profile and run-context refusals happen before anything runs", 
 
   test("phase unknown to the profile → PHASE_UNKNOWN (recette arrives with L5)", async () => {
     const h = harness({ env: CI_STAGING });
-    assert.equal((await refusal(["recette", "--project=mediexchange-staging"], h)).code, "PHASE_UNKNOWN");
+    assert.equal((await refusal(["recette", STAGING, "--stage=build"], h)).code, "PHASE_UNKNOWN");
     assert.deepEqual(h.calls, []);
   });
 
   test("expand outside CI → NOT_IN_CI", async () => {
     const h = harness({ env: { ...WEB_VARS } });
-    assert.equal((await refusal(["expand", "--project=mediexchange-staging"], h)).code, "NOT_IN_CI");
+    assert.equal((await refusal(["expand", STAGING], h)).code, "NOT_IN_CI");
     assert.deepEqual(h.calls, []);
   });
 
   test("CI but another workflow → WRONG_WORKFLOW", async () => {
     const h = harness({ env: { ...CI_STAGING, GITHUB_WORKFLOW_REF: "crepmaster/pharmapp/.github/workflows/ci.yml@refs/heads/main" } });
-    assert.equal((await refusal(["expand", "--project=mediexchange-staging"], h)).code, "WRONG_WORKFLOW");
+    assert.equal((await refusal(["expand", STAGING, "--stage=build"], h)).code, "WRONG_WORKFLOW");
     assert.deepEqual(h.calls, []);
   });
 
   test("CI but environment of another profile → WRONG_ENVIRONMENT", async () => {
     const h = harness({ env: { ...CI_STAGING, PHARMAPP_DEPLOY_ENVIRONMENT: "production" } });
-    assert.equal((await refusal(["expand", "--project=mediexchange-staging"], h)).code, "WRONG_ENVIRONMENT");
+    assert.equal((await refusal(["expand", STAGING, "--stage=build"], h)).code, "WRONG_ENVIRONMENT");
     assert.deepEqual(h.calls, []);
   });
 
   test("prod expand from the right workflow and environment → PHASE_NOT_ENABLED_FOR_PROFILE (D5)", async () => {
     const h = harness({ env: { ...CI_STAGING, PHARMAPP_DEPLOY_ENVIRONMENT: "production" } });
-    assert.equal((await refusal(["expand", "--project=mediexchange"], h)).code, "PHASE_NOT_ENABLED_FOR_PROFILE");
+    assert.equal((await refusal(["expand", "--project=mediexchange", "--stage=build"], h)).code, "PHASE_NOT_ENABLED_FOR_PROFILE");
     assert.deepEqual(h.calls, []);
   });
 
   for (const phase of ["contract", "verify"]) {
     test(`prod ${phase} → PHASE_NOT_ENABLED_FOR_PROFILE`, async () => {
-      const h = harness({ env: { ...CI_STAGING, PHARMAPP_DEPLOY_ENVIRONMENT: "production" } });
-      assert.equal((await refusal([phase, "--project=mediexchange"], h)).code, "PHASE_NOT_ENABLED_FOR_PROFILE");
+      const h = harness({ env: { ...CI_STAGING, ...CREDS, PHARMAPP_DEPLOY_ENVIRONMENT: "production" } });
+      assert.equal((await refusal([phase, "--project=mediexchange", "--stage=deploy"], h)).code, "PHASE_NOT_ENABLED_FOR_PROFILE");
       assertNoMutation(h);
     });
   }
 });
 
+describe("P1 — stages (REQ-3-GHA-03/04): build without identity, deploy scrubbed", () => {
+  test("CI without --stage → STAGE_REQUIRED, nothing called", async () => {
+    const h = harness({ env: { ...CI_STAGING, ...WEB_VARS } });
+    assert.equal((await refusal(["expand", STAGING], h)).code, "STAGE_REQUIRED");
+    assert.deepEqual(h.calls, []);
+  });
+
+  test("unknown stage → STAGE_UNKNOWN", async () => {
+    const h = harness({ env: CI_STAGING });
+    assert.equal((await refusal(["expand", STAGING, "--stage=all"], h)).code, "STAGE_UNKNOWN");
+    assert.deepEqual(h.calls, []);
+  });
+
+  test("local preflight --stage=deploy → NOT_IN_CI (an identity-bearing preflight is CI-only)", async () => {
+    const h = harness();
+    assert.equal((await refusal(["preflight", STAGING, "--stage=deploy"], h)).code, "NOT_IN_CI");
+    assert.deepEqual(h.calls, []);
+  });
+
+  test("preflight deploy stage from another workflow → WRONG_WORKFLOW (RUN-01 applies)", async () => {
+    const h = harness({ env: { ...CI_STAGING, ...CREDS, GITHUB_WORKFLOW_REF: "x/y/.github/workflows/ci.yml@refs/heads/main" } });
+    assert.equal((await refusal(["preflight", STAGING, "--stage=deploy"], h)).code, "WRONG_WORKFLOW");
+  });
+
+  for (const key of ["ACTIONS_ID_TOKEN_REQUEST_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_URL", "GOOGLE_APPLICATION_CREDENTIALS"]) {
+    test(`build stage holding ${key} → BUILD_HAS_IDENTITY, nothing called`, async () => {
+      const h = harness({ env: { ...CI_STAGING, ...WEB_VARS, [key]: "x" } });
+      assert.equal((await refusal(["expand", STAGING, "--stage=build"], h)).code, "BUILD_HAS_IDENTITY");
+      assert.deepEqual(h.calls, []);
+    });
+  }
+
+  for (const key of ["ACTIONS_ID_TOKEN_REQUEST_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_URL", "GITHUB_TOKEN"]) {
+    test(`deploy stage still holding ${key} → DEPLOY_ENV_NOT_SCRUBBED, nothing called`, async () => {
+      const h = harness({ env: { ...CI_STAGING, ...WEB_VARS, ...CREDS, [key]: "x" } });
+      assert.equal((await refusal(["expand", STAGING, "--stage=deploy"], h)).code, "DEPLOY_ENV_NOT_SCRUBBED");
+      assert.deepEqual(h.calls, []);
+    });
+  }
+
+  test("build stage: installs with scripts, tests, builds, writes the manifest — and calls nothing remote", async () => {
+    const h = harness();
+    await buildJob(h);
+    const calls = h.stageCalls();
+    assertSequence(calls, ["lock.read", ...CI_GATES, ...AFTER_LOCK, "flutter admin_panel pub get",
+      "flutter admin_panel build web", "flutter pharmapp_unified build web", "git status", "fs.write .deploy/build/manifest.json", "lock.release"]);
+    for (const prefix of ["firebase ", "firestore.", "fetch ", "inspect.", "localEndpoints"]) {
+      assert.equal(calls.some((c) => c.startsWith(prefix)), false, `build stage made a '${prefix}' call`);
+    }
+    assert.equal(calls.some((c) => c.includes("--ignore-scripts")), false);
+    const manifest = JSON.parse(h.written.get(path.join(STATE, "build", "manifest.json")));
+    assert.equal(manifest.sha, SHA);
+    assert.equal(manifest.phase, "expand");
+    assert.equal(manifest.functions.hash, HASH);
+    assert.match(manifest.hosting.app.definesFingerprint, /^sha256:[0-9a-f]{64}$/);
+    // No web config value travels in the artefact, only its fingerprint.
+    assert.equal(JSON.stringify(manifest).includes(WEB_VARS.PHARMAPP_STAGING_APP_API_KEY), false);
+    assertNoMutation(h);
+  });
+
+  test("deploy stage: --ignore-scripts, every npm child isolated, no test, no web build", async () => {
+    const h = harness();
+    await buildJob(h);
+    const r = await deployJob(h);
+    assert.equal(r.ok, true);
+    const calls = h.stageCalls();
+    assertSequence(calls, ["lock.read", ...CI_GATES, ...DEPLOY_INSTALL, "npm --prefix functions run build"]);
+    for (const forbidden of ["flutter", "npm --prefix functions test", "npm --prefix functions run test:", "npm run test:deploy", "npm ci --prefix"]) {
+      assert.equal(calls.some((c) => c.startsWith(forbidden)), false, `deploy stage ran '${forbidden}'`);
+    }
+    const deployNpm = h.npmEnvs.filter((n) => n.stage === "deploy");
+    assert.deepEqual(deployNpm.map((n) => n.args), [
+      "ci --ignore-scripts --prefix functions", "ci --ignore-scripts --prefix tools/deploy", "--prefix functions run build",
+    ]);
+    for (const n of deployNpm) assert.equal(n.env, ISOLATED_ENV, `npm ${n.args} did not get the isolated env`);
+  });
+
+  test("deploy stage: functions/lib is recompiled HERE before any of it is loaded (review L3, MAJEUR A)", async () => {
+    // localEndpoints and exportedNames load or read functions/lib; the Firebase
+    // CLI's discovery loads it too. All of that must follow the local build.
+    const h = harness();
+    await buildJob(h);
+    await deployJob(h);
+    const calls = h.stageCalls();
+    const build = calls.indexOf("npm --prefix functions run build");
+    assert.ok(build >= 0, "the deploy stage did not recompile functions/lib");
+    for (const [i, c] of calls.entries()) {
+      // hash.functions too: the compared hash must be the lib compiled HERE
+      // (architect review L3 round 2, MINEUR 1).
+      if (["localEndpoints", "exportedNames", "hash.functions"].includes(c) || c.startsWith("firebase ")) {
+        assert.ok(i > build, `'${c}' ran before the local build`);
+      }
+    }
+  });
+});
+
+describe("P1 — the deploy stage holds the artefact to the build manifest", () => {
+  test("no build manifest → BUILD_MANIFEST_MISSING before the lock and any install", async () => {
+    const h = harness();
+    const e = await deployRefusal(h);
+    assert.equal(e.code, "BUILD_MANIFEST_MISSING");
+    assert.equal(h.stageCalls().some((c) => c === "lock.acquire" || c.startsWith("npm ")), false);
+    assertNoMutation(h);
+  });
+
+  test("manifest of another phase → BUILD_MANIFEST_MISMATCH", async () => {
+    const h = harness();
+    await buildJob(h, "verify");
+    assert.equal((await deployRefusal(h, "expand")).code, "BUILD_MANIFEST_MISMATCH");
+    assertNoMutation(h);
+  });
+
+  test("manifest of another SHA → BUILD_MANIFEST_MISMATCH", async () => {
+    const h = harness();
+    await buildJob(h);
+    const file = path.join(STATE, "build", "manifest.json");
+    h.written.set(file, h.written.get(file).replace(SHA, "c".repeat(40)));
+    assert.equal((await deployRefusal(h)).code, "BUILD_MANIFEST_MISMATCH");
+    assertNoMutation(h);
+  });
+
+  test("web config changed between the two jobs → BUILD_MANIFEST_MISMATCH", async () => {
+    const h = harness();
+    await buildJob(h);
+    const e = await deployRefusal(h, "expand", { PHARMAPP_STAGING_APP_API_KEY: "AIzaAnotherKeyForTestsOnly0000000000" });
+    assert.equal(e.code, "BUILD_MANIFEST_MISMATCH");
+    assert.match(e.message, /hosting app defines/);
+    assertNoMutation(h);
+  });
+
+  test("functions/lib compiled in the deploy stage differs from the tested one → ARTIFACT_MISMATCH, no Firebase call", async () => {
+    const h = harness({ hashes: { deploy: { functions: "sha256:" + "0".repeat(64) } } });
+    await buildJob(h);
+    assert.equal((await deployRefusal(h)).code, "ARTIFACT_MISMATCH");
+    assert.equal(h.stageCalls().some((c) => c.startsWith("firebase ")), false);
+    assertNoMutation(h);
+    assert.equal(h.isLocked(), false);
+  });
+
+  test("a web build from the artefact differs → HOSTING_ARTIFACT_MISMATCH, no Firebase call", async () => {
+    const h = harness({ hashes: { deploy: { directory: "sha256:" + "1".repeat(64) } } });
+    await buildJob(h);
+    assert.equal((await deployRefusal(h)).code, "HOSTING_ARTIFACT_MISMATCH");
+    assert.equal(h.stageCalls().some((c) => c.startsWith("firebase ")), false);
+    assertNoMutation(h);
+  });
+});
+
 describe("P1 — CI checkout identity", () => {
   test("HEAD is not the dispatched SHA → DEPLOY_SHA_MISMATCH after the clean-tree gate", async () => {
     const h = harness({ env: { ...CI_STAGING, ...WEB_VARS }, headSha: "b".repeat(40) });
-    const e = await refusal(["expand", "--project=mediexchange-staging"], h);
+    const e = await refusal(["expand", STAGING, "--stage=build"], h);
     assert.equal(e.code, "DEPLOY_SHA_MISMATCH");
     assertSequence(h.calls, ["lock.read", ...CI_GATES]);
     assertNoMutation(h);
@@ -295,7 +504,7 @@ describe("P1 — CI checkout identity", () => {
 
   test("dispatched SHA malformed → DEPLOY_SHA_INVALID", async () => {
     const h = harness({ env: { ...CI_STAGING, ...WEB_VARS, PHARMAPP_DEPLOY_SHA: "main" } });
-    assert.equal((await refusal(["expand", "--project=mediexchange-staging"], h)).code, "DEPLOY_SHA_INVALID");
+    assert.equal((await refusal(["expand", STAGING, "--stage=build"], h)).code, "DEPLOY_SHA_INVALID");
     assertNoMutation(h);
   });
 });
@@ -303,7 +512,7 @@ describe("P1 — CI checkout identity", () => {
 describe("P1 — Functions env allowlist (L6, REQ-3-PROD-01)", () => {
   test("FUNCTIONS_EMULATOR in the staging env file → ENV_FORBIDDEN_KEY", async () => {
     const h = harness({ files: { "functions/.env.mediexchange-staging": "SANDBOX_ENABLED=true\nFUNCTIONS_EMULATOR=true\n" } });
-    const e = await refusal(["preflight", "--project=mediexchange-staging"], h);
+    const e = await refusal(["preflight", STAGING], h);
     assert.equal(e.code, "ENV_FORBIDDEN_KEY");
     assertSequence(h.calls, ["lock.read", ...LOCAL_GATES]);
     assert.equal(h.calls.includes("lock.acquire"), false);
@@ -312,7 +521,7 @@ describe("P1 — Functions env allowlist (L6, REQ-3-PROD-01)", () => {
 
   test("FUNCTIONS_EMULATOR in the generic .env (loaded for every project) → ENV_FORBIDDEN_KEY", async () => {
     const h = harness({ files: { "functions/.env": "FUNCTIONS_EMULATOR=true\n" } });
-    assert.equal((await refusal(["preflight", "--project=mediexchange-staging"], h)).code, "ENV_FORBIDDEN_KEY");
+    assert.equal((await refusal(["preflight", STAGING], h)).code, "ENV_FORBIDDEN_KEY");
   });
 
   test("SANDBOX_ENABLED in a prod env file → ENV_KEY_NOT_ALLOWED", async () => {
@@ -330,19 +539,27 @@ describe("P1 — Functions env allowlist (L6, REQ-3-PROD-01)", () => {
 
   test("an unknown key in the staging file → ENV_KEY_NOT_ALLOWED", async () => {
     const h = harness({ files: { "functions/.env.mediexchange-staging": "SANDBOX_ENABLED=true\nPAYSTACK_SECRET=x\n" } });
-    assert.equal((await refusal(["preflight", "--project=mediexchange-staging"], h)).code, "ENV_KEY_NOT_ALLOWED");
+    assert.equal((await refusal(["preflight", STAGING], h)).code, "ENV_KEY_NOT_ALLOWED");
   });
 
   test("staging without SANDBOX_ENABLED → ENV_REQUIRED_MISSING", async () => {
     const h = harness({ files: { "functions/.env.mediexchange-staging": null } });
-    assert.equal((await refusal(["preflight", "--project=mediexchange-staging"], h)).code, "ENV_REQUIRED_MISSING");
+    assert.equal((await refusal(["preflight", STAGING], h)).code, "ENV_REQUIRED_MISSING");
+  });
+
+  test("the deploy stage re-checks the env files of its own checkout", async () => {
+    const h = harness();
+    await buildJob(h);
+    h.deps.fs.writeText(path.join(ROOT, "functions", ".env.mediexchange-staging"), "SANDBOX_ENABLED=true\nX=1\n");
+    assert.equal((await deployRefusal(h)).code, "ENV_KEY_NOT_ALLOWED");
+    assertNoMutation(h);
   });
 });
 
 describe("P1 — web configuration (D12, REQ-3-PROD-02)", () => {
   test("expand without the repository variables → WEB_CONFIG_MISSING before the lock", async () => {
     const h = harness({ env: { ...CI_STAGING } });
-    const e = await refusal(["expand", "--project=mediexchange-staging"], h);
+    const e = await refusal(["expand", STAGING, "--stage=build"], h);
     assert.equal(e.code, "WEB_CONFIG_MISSING");
     assertSequence(h.calls, ["lock.read", ...CI_GATES]);
     assert.equal(h.calls.includes("lock.acquire"), false);
@@ -351,44 +568,50 @@ describe("P1 — web configuration (D12, REQ-3-PROD-02)", () => {
 
   test("app id and sender id disagree → WEB_CONFIG_INVALID", async () => {
     const h = harness({ env: { ...CI_STAGING, ...WEB_VARS, PHARMAPP_STAGING_APP_SENDER_ID: "999" } });
-    assert.equal((await refusal(["expand", "--project=mediexchange-staging"], h)).code, "WEB_CONFIG_INVALID");
+    assert.equal((await refusal(["expand", STAGING, "--stage=build"], h)).code, "WEB_CONFIG_INVALID");
     assertNoMutation(h);
   });
 
-  test("an API key not registered on the target project (e.g. another project's) → WEB_SDK_CONFIG_MISMATCH before any build", async () => {
+  test("an API key not registered on the target project → WEB_SDK_CONFIG_MISMATCH in the deploy stage, before any mutation", async () => {
     // Architect review L8 D1: project id, defines and build-info would all say
     // the right project; only the key is foreign. The target project's
-    // registered app config (apps:sdkconfig) is the authority.
-    const h = harness({ env: { ...CI_STAGING, ...WEB_VARS, PHARMAPP_STAGING_ADMIN_API_KEY: "AIzaForeignKeyForTestsOnly0000000000" } });
-    assert.equal((await refusal(["expand", "--project=mediexchange-staging"], h)).code, "WEB_SDK_CONFIG_MISMATCH");
-    assert.ok(h.calls.some((c) => c.startsWith("firebase apps:sdkconfig")), "the registered config was not consulted");
-    assert.equal(h.calls.some((c) => c.startsWith("flutter")), false, "a web build ran with a foreign key");
+    // registered app config (apps:sdkconfig) is the authority. It needs an
+    // identity, so it runs in the deploy stage; the build job (no identity)
+    // has built with the foreign key, and nothing of it is deployed.
+    const foreign = { PHARMAPP_STAGING_ADMIN_API_KEY: "AIzaForeignKeyForTestsOnly0000000000" };
+    const h = harness();
+    await buildJob(h, "expand", foreign);
+    const e = await deployRefusal(h, "expand", foreign);
+    assert.equal(e.code, "WEB_SDK_CONFIG_MISMATCH");
+    assert.ok(h.stageCalls().some((c) => c.startsWith("firebase apps:sdkconfig")), "the registered config was not consulted");
+    assert.equal(h.stageCalls().some((c) => c.startsWith("firebase functions:list")), false, "remote work began before the check");
     assertNoMutation(h);
   });
 });
 
 describe("P1 — remote inventory refusals (REQ-3-DEL-01/02) come before any mutation", () => {
-  const expand = (opts) => harness({ env: { ...CI_STAGING, ...WEB_VARS }, ...opts });
-  const BEFORE_MUTATION = ["lock.read", ...CI_GATES, ...AFTER_LOCK, "firebase apps:sdkconfig",
-    "flutter admin_panel pub get", "flutter admin_panel build web", "fs.write admin_panel/build/web/build-info.json",
-    "flutter pharmapp_unified pub get", "flutter pharmapp_unified build web",
+  const BEFORE_MUTATION = ["lock.read", ...CI_GATES, ...DEPLOY_INSTALL, "git status", "firebase apps:sdkconfig",
     "firebase functions:list", "inspect.functions", "inspect.rules"];
 
+  async function expandRefusal(opts) {
+    const h = harness(opts);
+    await buildJob(h);
+    return { h, e: await deployRefusal(h) };
+  }
+
   test("a remote Function absent from this commit and not allowlisted → UNEXPECTED_REMOTE_FUNCTION", async () => {
-    const h = expand({ inventory: [row("alpha"), row("beta"), row("legacyThing")] });
-    const e = await refusal(["expand", "--project=mediexchange-staging"], h);
+    const { h, e } = await expandRefusal({ inventory: [row("alpha"), row("beta"), row("legacyThing")] });
     assert.equal(e.code, "UNEXPECTED_REMOTE_FUNCTION");
     assert.match(e.message, /legacyThing/);
-    assertSequence(h.calls, BEFORE_MUTATION);
+    assertSequence(h.stageCalls(), BEFORE_MUTATION);
     assertNoMutation(h);
     assert.equal(h.isLocked(), false, "the refusal must release the lock it owns");
   });
 
   test("an expected Function deployed on another platform → UNSAFE_MIGRATION_REQUIRED", async () => {
-    const h = expand({ inventory: [row("alpha", { platform: "gcfv1" }), row("beta")] });
-    const e = await refusal(["expand", "--project=mediexchange-staging"], h);
+    const { h, e } = await expandRefusal({ inventory: [row("alpha", { platform: "gcfv1" }), row("beta")] });
     assert.equal(e.code, "UNSAFE_MIGRATION_REQUIRED");
-    assertSequence(h.calls, [...BEFORE_MUTATION, "localEndpoints"]);
+    assertSequence(h.stageCalls(), [...BEFORE_MUTATION, "localEndpoints"]);
     assertNoMutation(h);
   });
 
@@ -396,14 +619,14 @@ describe("P1 — remote inventory refusals (REQ-3-DEL-01/02) come before any mut
     const trig = row("beta");
     delete trig.callableTrigger;
     trig.httpsTrigger = {};
-    const h = expand({ inventory: [row("alpha"), trig] });
-    assert.equal((await refusal(["expand", "--project=mediexchange-staging"], h)).code, "UNSAFE_MIGRATION_REQUIRED");
+    const { h, e } = await expandRefusal({ inventory: [row("alpha"), trig] });
+    assert.equal(e.code, "UNSAFE_MIGRATION_REQUIRED");
     assertNoMutation(h);
   });
 
   test("an expected Function in another region → UNSAFE_MIGRATION_REQUIRED", async () => {
-    const h = expand({ inventory: [row("alpha", { region: "us-central1" }), row("beta")] });
-    assert.equal((await refusal(["expand", "--project=mediexchange-staging"], h)).code, "UNSAFE_MIGRATION_REQUIRED");
+    const { h, e } = await expandRefusal({ inventory: [row("alpha", { region: "us-central1" }), row("beta")] });
+    assert.equal(e.code, "UNSAFE_MIGRATION_REQUIRED");
     assertNoMutation(h);
   });
 });
@@ -411,11 +634,12 @@ describe("P1 — remote inventory refusals (REQ-3-DEL-01/02) come before any mut
 describe("P1 — positive paths", () => {
   test("local preflight: gates in order, no Firebase call at all, manifest written, lock released", async () => {
     const h = harness();
-    const r = await runDeploy({ argv: ["preflight", "--project=mediexchange-staging"], deps: h.deps });
+    const r = await runDeploy({ argv: ["preflight", STAGING], deps: h.deps });
     assert.equal(r.ok, true);
     assertSequence(h.calls, ["lock.read", ...LOCAL_GATES, ...AFTER_LOCK, "git status", "fs.write .deploy/manifest-preflight-staging-", "lock.release"]);
     assert.equal(h.calls.some((c) => c.startsWith("firebase ")), false, "preflight reached the Firebase CLI");
     assert.equal(h.calls.some((c) => c.startsWith("firestore.")), false);
+    assert.equal(h.calls.some((c) => c.includes("build/manifest.json")), false, "a local preflight wrote a CI build manifest");
     assertNoMutation(h);
   });
 
@@ -426,11 +650,35 @@ describe("P1 — positive paths", () => {
     assert.equal(h.calls.some((c) => c.startsWith("firebase ") || c.startsWith("firestore.")), false);
   });
 
-  test("staging expand: defines, build-info, mutation order, proof written last", async () => {
-    const h = harness({ env: { ...CI_STAGING, ...WEB_VARS } });
-    const r = await runDeploy({ argv: ["expand", "--project=mediexchange-staging"], deps: h.deps });
+  test("CI preflight deploy stage: read-only remote reads, no mutation, no proof access (REQ-3-PHASE-02)", async () => {
+    const h = harness();
+    await buildJob(h, "preflight");
+    const r = await deployJob(h, "preflight");
     assert.equal(r.ok, true);
+    const calls = h.stageCalls();
+    assertSequence(calls, [...DEPLOY_INSTALL, "firebase functions:list", "localEndpoints",
+      "inspect.hosting mediexchange-staging-admin", "inspect.hosting mediexchange-staging", "inspect.rules", "fs.write .deploy/promotion-preflight.json", "lock.release"]);
+    assert.equal(calls.some((c) => c.startsWith("firestore.")), false, "preflight touched the proof document");
+    assertNoMutation(h);
+  });
 
+  test("CI prod preflight deploy stage stays read-only although prod has no proof document", async () => {
+    const h = harness({ files: { "functions/.env.mediexchange": "# none\n" } });
+    const prodEnv = { ...CI_STAGING, PHARMAPP_DEPLOY_ENVIRONMENT: "production" };
+    h.enterStage("build");
+    h.deps.env = prodEnv;
+    await runDeploy({ argv: ["preflight", "--project=mediexchange", "--stage=build"], deps: h.deps });
+    h.enterStage("deploy");
+    h.deps.env = { ...prodEnv, ...CREDS };
+    const r = await runDeploy({ argv: ["preflight", "--project=mediexchange", "--stage=deploy"], deps: h.deps });
+    assert.equal(r.project, "mediexchange");
+    assert.ok(h.stageCalls().includes("firebase functions:list --project mediexchange --json"));
+    assertNoMutation(h);
+  });
+
+  test("staging expand: build job builds with the defines, deploy job mutates in order and records the proof last", async () => {
+    const h = harness();
+    await buildJob(h);
     const build = h.calls.find((c) => c.startsWith("flutter pharmapp_unified build web"));
     for (const define of ["PHARMAPP_FIREBASE_PROJECT_ID=mediexchange-staging", "SANDBOX_UX=true",
       `PHARMAPP_FIREBASE_APP_ID=${WEB_VARS.PHARMAPP_STAGING_APP_APP_ID}`]) {
@@ -439,10 +687,12 @@ describe("P1 — positive paths", () => {
     for (const legacy of ["USE_STAGING", "STAGING_API_KEY", "FIREBASE_PROJECT_ID=", "USE_EMULATOR"]) {
       assert.equal(build.includes(`--dart-define=${legacy}`), false, `legacy define ${legacy} still passed`);
     }
-
     const info = JSON.parse(h.written.get(path.join(ROOT, "pharmapp_unified", "build", "web", "build-info.json")));
     assert.deepEqual(info, { project: "mediexchange-staging", sha: SHA, profile: "staging" });
+    assertNoMutation(h);
 
+    const r = await deployJob(h);
+    assert.equal(r.ok, true);
     assert.deepEqual(h.mutations, [
       "firebase deploy --only firestore:indexes --project mediexchange-staging --non-interactive",
       "firebase deploy --only functions --project mediexchange-staging --non-interactive",
@@ -450,10 +700,12 @@ describe("P1 — positive paths", () => {
       "firebase deploy --only hosting:app --project mediexchange-staging --non-interactive",
       "firestore.setProof",
     ]);
-    assertSequence(h.calls, ["localEndpoints", "firebase deploy --only firestore:indexes",
+    assertSequence(h.stageCalls(), ["firebase apps:sdkconfig", "localEndpoints", "firebase deploy --only firestore:indexes",
       "firebase deploy --only functions", "firebase functions:list", "fetch https://europe-west1-mediexchange-staging.cloudfunctions.net/health",
       "firebase deploy --only hosting:admin", "fetch https://mediexchange-staging-admin.web.app/",
-      "firestore.setProof", "firestore.getProof", "lock.release"]);
+      "firestore.setProof", "firestore.getProof", "fs.write .deploy/promotion-expand.json", "lock.release"]);
+    const promotion = JSON.parse(h.written.get(path.join(STATE, "promotion-expand.json")));
+    assert.deepEqual([promotion.sha, promotion.functionsArtifactHash, promotion.project], [SHA, HASH, "mediexchange-staging"]);
     assert.equal(h.isLocked(), false);
   });
 });

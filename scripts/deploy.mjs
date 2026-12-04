@@ -47,6 +47,12 @@ import {
   checkPhase,
   checkProject,
   checkRunContext,
+  checkStage,
+  checkStageIdentity,
+  checkPromotionImplemented,
+  checkBuildManifest,
+  webDefinesFingerprint,
+  BUILD_MANIFEST_SCHEMA,
   checkRemotePhaseEnabled,
   checkWorktreeClean,
   checkCommitPushed,
@@ -115,9 +121,22 @@ export class DeployRefusal extends Error {
 export const MUTATING_FIREBASE_COMMANDS = Object.freeze(["deploy", "functions:delete"]);
 
 /**
- * Runs one phase. Resolves with `{ ok: true, phase, project }`, or rejects
- * with a DeployRefusal after releasing the lock this run owns. Any other
- * exception is a crash: the lock is deliberately kept for a human.
+ * Runs one phase, or one stage of it. Resolves with `{ ok: true, phase,
+ * project, stage }`, or rejects with a DeployRefusal after releasing the lock
+ * this run owns. Any other exception is a crash: the lock is deliberately kept
+ * for a human.
+ *
+ * Stages (REQ-3-GHA-03/04): in deploy.yml a phase runs as two jobs.
+ *   --stage=build   no identity. Installs WITH scripts, runs every test, builds
+ *                   Functions and (expand) both web sites, hashes them, writes
+ *                   `.deploy/build/manifest.json`. Calls no remote service.
+ *   --stage=deploy  the only identity-bearing stage. Installs with
+ *                   --ignore-scripts, runs nothing of the test suites, holds the
+ *                   downloaded artefact to the manifest, then talks to the
+ *                   project. npm and the Firebase CLI get an allowlisted
+ *                   environment with an empty HOME.
+ * Locally (no --stage), `preflight` runs as one piece, without identity and
+ * without remote access: the build stage plus a local manifest.
  */
 export async function runDeploy({ argv, deps }) {
   const { root, stateDir, env, say } = deps;
@@ -141,19 +160,24 @@ export async function runDeploy({ argv, deps }) {
     // ---- arguments and profile ------------------------------------------
     const phases = argv.filter((a) => !a.startsWith("-"));
     const projects = argv.filter((a) => a.startsWith("--project="));
-    if (phases.length > 1 || projects.length > 1) {
-      fail({ code: "ARGS_AMBIGUOUS", message: "Give exactly one phase and one --project=<id>." });
+    const stages = argv.filter((a) => a.startsWith("--stage="));
+    if (phases.length > 1 || projects.length > 1 || stages.length > 1) {
+      fail({ code: "ARGS_AMBIGUOUS", message: "Give exactly one phase, one --project=<id> and at most one --stage=<stage>." });
     }
     const phase = phases[0];
     // Everything after the first "=": `--project=a=b` is project "a=b"
     // (unknown, refused), never "a" (architect review remark).
     const project = projects[0]?.slice("--project=".length);
+    const stageArg = stages[0]?.slice("--stage=".length);
     const { profile } = must(checkProject(project));
     must(checkPhase(phase, profile));
-    const { ci } = must(checkRunContext({ phase, profile, env }));
+    const { ci } = must(checkRunContext({ phase, profile, env, stage: stageArg }));
+    const { stage } = must(checkStage({ stage: stageArg, ci }));
+    must(checkStageIdentity({ stage, env }));
     must(checkRemotePhaseEnabled({ phase, profile }));
+    must(checkPromotionImplemented({ phase, profile }));
 
-    say(`\n▸ deploy — phase '${phase}' on ${profile.projectId} (profile ${profile.name})\n`);
+    say(`\n▸ deploy — phase '${phase}'${stage ? `, stage '${stage}'` : ""} on ${profile.projectId} (profile ${profile.name})\n`);
 
     must(checkNoConcurrentRun(deps.lock.read(), deps.now()));
 
@@ -161,8 +185,8 @@ export async function runDeploy({ argv, deps }) {
     // was launched directly rather than through `npm run deploy`.
     const { npmCli } = must(deps.npmRuntime());
     const tools = deps.bootstrapTools(npmCli);
-    must(checkRequiredTools(phase, tools));
-    say("  ✓ bootstrap tools present (node, npm runtime, java)");
+    must(checkRequiredTools(phase, tools, stage));
+    say("  ✓ bootstrap tools present");
 
     must(checkWorktreeClean(await git(["status", "--porcelain", "--untracked-files=all"])));
     say("  ✓ worktree clean");
@@ -202,12 +226,14 @@ export async function runDeploy({ argv, deps }) {
     must(checkFunctionsMain(functionsPkg));
     say("  ✓ package main points at the verified entry point");
 
-    if (phase !== "preflight" && env.FIRESTORE_EMULATOR_HOST) {
+    if ((phase !== "preflight" || stage === "deploy") && env.FIRESTORE_EMULATOR_HOST) {
       fail({ code: "EMULATOR_FORBIDDEN", message: "Remote phases refuse FIRESTORE_EMULATOR_HOST." });
     }
 
     // The web configuration is read BEFORE any installation or mutation, so a
-    // missing repository variable (D12) refuses early.
+    // missing repository variable (D12) refuses early. Both stages read it:
+    // build to pass it to Flutter, deploy to check it against the project and
+    // against what the build job says it used.
     let webSites = null;
     if (phase === "expand") {
       webSites = profile.hosting.map((site) => {
@@ -228,9 +254,24 @@ export async function runDeploy({ argv, deps }) {
         };
         // REQ-3-PROD-02, before any mutation.
         must(checkWebDefines({ defines, profile }));
-        return { ...site, apiKey, appId, senderId, defines };
+        return { ...site, apiKey, appId, senderId, defines, definesFingerprint: webDefinesFingerprint(defines, deps.hash.text) };
       });
       say("  ✓ web build defines match the profile");
+    }
+
+    // REQ-3-GHA-04: the deploy stage runs only on the build job's output, and
+    // only if the manifest names this very run. Read before the lock and
+    // before any installation.
+    const buildManifestPath = path.join(stateDir, "build", "manifest.json");
+    let built = null;
+    if (stage === "deploy") {
+      const text = deps.fs.readText(buildManifestPath);
+      const manifest = text === null ? null : must(parseJsonOrRefuse(text, ".deploy/build/manifest.json")).value;
+      built = must(checkBuildManifest({
+        manifest, profile, phase, sha: localSha,
+        webFingerprints: webSites ? Object.fromEntries(webSites.map((s) => [s.name, s.definesFingerprint])) : null,
+      })).manifest;
+      say("  ✓ build manifest names this project, phase and SHA");
     }
 
     const acquired = must(deps.lock.acquire({
@@ -241,99 +282,6 @@ export async function runDeploy({ argv, deps }) {
       nowMs: deps.now(),
     }));
     ownedLockUuid = acquired.uuid;
-
-    say("\n  local gates (no mutation, nothing leaves this machine)");
-
-    async function gate(label, npmArgs, timeoutMs) {
-      const r = await deps.runNpm(npmCli, npmArgs, { timeoutMs });
-      say(`  ${r.ok ? "✓" : "✗"} ${label}`);
-      if (!r.ok) fail({ code: r.code, message: `${label}: ${r.message}` });
-      return r;
-    }
-
-    // Dependencies come from the lockfiles: `npm ci` reinstalls exactly what
-    // is pinned. The two trees install separately and deliberately.
-    await gate("install functions (npm ci)", ["ci", "--prefix", "functions"], 900_000);
-    await gate("install tooling (npm ci)", ["ci", "--prefix", "tools/deploy"], 900_000);
-
-    // The Firebase CLI exists only once tools/deploy is installed; it is
-    // resolved from tools/deploy's lockfile, never from functions.
-    const firebase = deps.resolveFirebaseCli();
-    must(checkFirebaseRuntime(phase, firebase));
-    say(`  ✓ Firebase CLI ${firebase.version} resolved from tools/deploy's lockfile`);
-
-    const toolsPkg = must(parseJsonOrRefuse(readText("tools/deploy/package.json"), "tools/deploy/package.json")).value;
-    const toolsLock = must(parseJsonOrRefuse(readText("tools/deploy/package-lock.json"), "tools/deploy/package-lock.json")).value;
-    must(checkFirebaseCliVersion({
-      declaredVersion: toolsPkg?.devDependencies?.["firebase-tools"],
-      lockedVersion: toolsLock?.packages?.["node_modules/firebase-tools"]?.version,
-      installedVersion: firebase.version,
-    }));
-    say("  ✓ CLI version agrees across manifest, lockfile and installation");
-
-    await gate("functions build", ["--prefix", "functions", "run", "build"], 600_000);
-    await gate("artefact verification", ["--prefix", "functions", "run", "verify:exports"], 60_000);
-    await gate("functions test suite", ["--prefix", "functions", "test"], 900_000);
-    await gate("barrier self-test", ["--prefix", "functions", "run", "test:barrier"], 120_000);
-    await gate("deploy gate self-test", ["run", "test:deploy"], 300_000);
-    await gate("firestore rules suite", ["--prefix", "functions", "run", "test:rules"], 900_000);
-
-    // Firebase CLI calls (all remote) run with an allowlisted environment and
-    // an empty configuration home (REQ-3-GHA-04).
-    const cliEnv = deps.firebaseEnv();
-    const firebaseCall = (args, opts = {}) =>
-      deps.runFirebase(firebase.firebaseCli, args, { timeoutMs: 120_000, env: cliEnv, ...opts });
-
-    let hosting = null;
-    if (phase === "expand") {
-      const runtime = deps.flutter.runtime();
-      if (!runtime) fail({ code: "FLUTTER_RUNTIME_MISSING", message: "Set FLUTTER_ROOT to an installed Flutter SDK with its cached Dart tool." });
-      hosting = [];
-      for (const site of webSites) {
-        const sdk = await firebaseCall(
-          ["apps:sdkconfig", "web", site.appId, "--project", profile.projectId, "--json"],
-          // Keep the API key in memory for comparison, never surface it.
-          { redact: (value) => value }
-        );
-        if (!sdk.ok) fail({ code: sdk.code, message: `${site.name} SDK config could not be read.` });
-        must(checkWebSdkConfig({
-          response: must(parseJsonOrRefuse(sdk.stdout, `${site.name} SDK config`)).value,
-          apiKey: site.apiKey, appId: site.appId, senderId: site.senderId, projectId: profile.projectId,
-        }));
-        for (const assets of site.name === "app" ? ["assets/images", "assets/icons"] : ["assets/images"]) {
-          if (!deps.fs.exists(path.join(root, site.dir, assets))) {
-            fail({ code: "WEB_ASSET_MISSING", message: `${site.dir}/${assets} is required by pubspec.yaml.` });
-          }
-        }
-        const cwd = path.join(root, site.dir);
-        const pub = await deps.flutter.run(runtime, ["pub", "get"], { cwd, timeoutMs: 900_000 });
-        if (!pub.ok) fail({ code: pub.code, message: `${site.name} pub get: ${pub.message}` });
-        const build = await deps.flutter.run(runtime, ["build", "web", "--release",
-          ...Object.entries(site.defines).map(([k, v]) => `--dart-define=${k}=${v}`),
-        ], { cwd, timeoutMs: 1_200_000 });
-        if (!build.ok) fail({ code: build.code, message: `${site.name} web build: ${build.message}` });
-        const outDir = path.join(cwd, "build", "web");
-        const index = path.join(outDir, "index.html");
-        if (!deps.fs.exists(index)) fail({ code: "WEB_BUILD_EMPTY", message: `${site.name} build produced no index.html.` });
-        // L8b: what the script passed. The app exposes what it actually uses.
-        deps.fs.writeText(path.join(outDir, "build-info.json"),
-          JSON.stringify({ project: profile.projectId, sha: localSha, profile: profile.name }) + "\n");
-        hosting.push({ ...site, outDir, artifactHash: deps.hash.directory(outDir), indexHash: deps.hash.file(index) });
-        say(`  ✓ ${site.name} web build hashed`);
-      }
-    }
-
-    // --- artefact identity ---------------------------------------------------
-    // Computed AFTER the last build and every test, over exactly the file set
-    // Firebase would package. This is the payload the passing tests vouch for.
-    let artefact;
-    try {
-      artefact = deps.hash.functions(firebaseConfig);
-    } catch (e) {
-      if (e && e.code === SYMLINK_CYCLE_CODE) fail({ code: e.code, message: e.message });
-      throw e;
-    }
-    say(`  ✓ Functions payload hashed — ${artefact.fileCount} files, ${artefact.hash.slice(0, 22)}…`);
 
     // --- anti-drift check ------------------------------------------------------
     async function driftVerdict() {
@@ -353,11 +301,126 @@ export async function runDeploy({ argv, deps }) {
         finalRemoteSource: "ls-remote",
       });
     }
-    const { sha: finalSha } = must(await driftVerdict());
-    say("  ✓ no Git drift since the start");
 
-    if (phase === "preflight") {
-      // Written ONLY now: neither the hash nor the drift check has refused.
+    function hashFunctionsPayload() {
+      try {
+        return deps.hash.functions(firebaseConfig);
+      } catch (e) {
+        if (e && e.code === SYMLINK_CYCLE_CODE) fail({ code: e.code, message: e.message });
+        throw e;
+      }
+    }
+
+    if (stage !== "deploy") {
+      // =====================================================================
+      // BUILD (CI build job, or the whole of a local preflight). No identity,
+      // no Firebase CLI call outside the local emulator, no remote read.
+      // =====================================================================
+      say("\n  local gates (no mutation, nothing leaves this machine)");
+
+      async function gate(label, npmArgs, timeoutMs) {
+        const r = await deps.runNpm(npmCli, npmArgs, { timeoutMs });
+        say(`  ${r.ok ? "✓" : "✗"} ${label}`);
+        if (!r.ok) fail({ code: r.code, message: `${label}: ${r.message}` });
+        return r;
+      }
+
+      // Dependencies come from the lockfiles: `npm ci` reinstalls exactly what
+      // is pinned. The two trees install separately and deliberately.
+      await gate("install functions (npm ci)", ["ci", "--prefix", "functions"], 900_000);
+      await gate("install tooling (npm ci)", ["ci", "--prefix", "tools/deploy"], 900_000);
+
+      // The Firebase CLI exists only once tools/deploy is installed; it is
+      // resolved from tools/deploy's lockfile, never from functions.
+      const firebase = deps.resolveFirebaseCli();
+      must(checkFirebaseRuntime(phase, firebase));
+      say(`  ✓ Firebase CLI ${firebase.version} resolved from tools/deploy's lockfile`);
+
+      const toolsPkg = must(parseJsonOrRefuse(readText("tools/deploy/package.json"), "tools/deploy/package.json")).value;
+      const toolsLock = must(parseJsonOrRefuse(readText("tools/deploy/package-lock.json"), "tools/deploy/package-lock.json")).value;
+      must(checkFirebaseCliVersion({
+        declaredVersion: toolsPkg?.devDependencies?.["firebase-tools"],
+        lockedVersion: toolsLock?.packages?.["node_modules/firebase-tools"]?.version,
+        installedVersion: firebase.version,
+      }));
+      say("  ✓ CLI version agrees across manifest, lockfile and installation");
+
+      await gate("functions build", ["--prefix", "functions", "run", "build"], 600_000);
+      await gate("artefact verification", ["--prefix", "functions", "run", "verify:exports"], 60_000);
+      await gate("functions test suite", ["--prefix", "functions", "test"], 900_000);
+      await gate("barrier self-test", ["--prefix", "functions", "run", "test:barrier"], 120_000);
+      await gate("deploy gate self-test", ["run", "test:deploy"], 300_000);
+      await gate("firestore rules suite", ["--prefix", "functions", "run", "test:rules"], 900_000);
+
+      // Web builds (expand). The registered SDK config of the target project
+      // (apps:sdkconfig) needs an identity: it is checked by the deploy stage,
+      // before any mutation (architect review L8 D1).
+      let hosting = null;
+      if (phase === "expand") {
+        const runtime = deps.flutter.runtime();
+        if (!runtime) fail({ code: "FLUTTER_RUNTIME_MISSING", message: "Set FLUTTER_ROOT to an installed Flutter SDK with its cached Dart tool." });
+        hosting = [];
+        for (const site of webSites) {
+          for (const assets of site.name === "app" ? ["assets/images", "assets/icons"] : ["assets/images"]) {
+            if (!deps.fs.exists(path.join(root, site.dir, assets))) {
+              fail({ code: "WEB_ASSET_MISSING", message: `${site.dir}/${assets} is required by pubspec.yaml.` });
+            }
+          }
+          const cwd = path.join(root, site.dir);
+          const pub = await deps.flutter.run(runtime, ["pub", "get"], { cwd, timeoutMs: 900_000 });
+          if (!pub.ok) fail({ code: pub.code, message: `${site.name} pub get: ${pub.message}` });
+          const build = await deps.flutter.run(runtime, ["build", "web", "--release",
+            ...Object.entries(site.defines).map(([k, v]) => `--dart-define=${k}=${v}`),
+          ], { cwd, timeoutMs: 1_200_000 });
+          if (!build.ok) fail({ code: build.code, message: `${site.name} web build: ${build.message}` });
+          const outDir = path.join(cwd, "build", "web");
+          const index = path.join(outDir, "index.html");
+          if (!deps.fs.exists(index)) fail({ code: "WEB_BUILD_EMPTY", message: `${site.name} build produced no index.html.` });
+          // L8b: what the script passed. The app exposes what it actually uses.
+          deps.fs.writeText(path.join(outDir, "build-info.json"),
+            JSON.stringify({ project: profile.projectId, sha: localSha, profile: profile.name }) + "\n");
+          hosting.push({ ...site, outDir, artifactHash: deps.hash.directory(outDir), indexHash: deps.hash.file(index) });
+          say(`  ✓ ${site.name} web build hashed`);
+        }
+      }
+
+      // --- artefact identity ---------------------------------------------------
+      // Computed AFTER the last build and every test, over exactly the file set
+      // Firebase would package: the lib compiled from this commit, by the run
+      // whose gates just passed. (The gates exercise the sources; this hash
+      // binds the compiled output, which the deploy stage recompiles and
+      // must reproduce.)
+      const artefact = hashFunctionsPayload();
+      say(`  ✓ Functions payload hashed — ${artefact.fileCount} files, ${artefact.hash.slice(0, 22)}…`);
+
+      const { sha: finalSha } = must(await driftVerdict());
+      say("  ✓ no Git drift since the start");
+
+      if (stage === "build") {
+        // What the deploy job will hold the artefact to. Hashes and the defines
+        // FINGERPRINT only: the artefact carries no secret (public repository).
+        const stageManifest = {
+          schema: BUILD_MANIFEST_SCHEMA,
+          project: profile.projectId,
+          profile: profile.name,
+          phase,
+          sha: finalSha,
+          functions: { hash: artefact.hash, fileCount: artefact.fileCount },
+          hosting: hosting ? Object.fromEntries(hosting.map((site) => [site.name, {
+            artifactHash: site.artifactHash, indexHash: site.indexHash, definesFingerprint: site.definesFingerprint,
+          }])) : null,
+          builtAt: new Date(deps.now()).toISOString(),
+        };
+        deps.fs.writeText(buildManifestPath, JSON.stringify(stageManifest, null, 2) + "\n");
+        const release = deps.lock.release(ownedLockUuid);
+        ownedLockUuid = null;
+        must(concludeRelease(release));
+        say(`\n✅ build stage of ${phase} passed — ${localSha.slice(0, 8)} for ${profile.projectId}. No identity was used.\n`);
+        return { ok: true, phase, project: profile.projectId, stage: "build", buildManifest: buildManifestPath };
+      }
+
+      // Local preflight. Written ONLY now: neither the hash nor the drift check
+      // has refused.
       const manifest = buildManifest({
         projectId: profile.projectId,
         phase: "preflight",
@@ -381,12 +444,104 @@ export async function runDeploy({ argv, deps }) {
       return { ok: true, phase, project: profile.projectId, manifest: out };
     }
 
+    // =======================================================================
+    // DEPLOY STAGE (CI deploy job, identity from WIF). Runs no test suite.
+    // functions/lib is NOT taken from the build job: it is recompiled here,
+    // from this checkout, BEFORE any of it is loaded, and held to the
+    // manifest. The build job ran install scripts, jest, the emulator and pub;
+    // nothing it produced is executed in this job (architect review L3,
+    // MAJEUR A). build/web is served, never executed here (REQ-3-GHA-05).
+    // =======================================================================
+    say("\n  deploy stage — artefact from the build job, identity from WIF");
+
+    // REQ-3-GHA-04: npm (no ~/.npmrc, no inherited token), the Firebase CLI
+    // and the hooks it runs get the allowlisted environment and an empty HOME.
+    // git and the bootstrap probes keep the job environment, already scrubbed
+    // of the OIDC request variables (checkStageIdentity).
+    const childEnv = deps.isolatedEnv();
+
+    async function install(label, npmArgs) {
+      const r = await deps.runNpm(npmCli, npmArgs, { timeoutMs: 900_000, env: childEnv });
+      say(`  ${r.ok ? "✓" : "✗"} ${label}`);
+      if (!r.ok) fail({ code: r.code, message: `${label}: ${r.message}` });
+    }
+    // No dependency lifecycle script runs in the job that holds the identity.
+    await install("install functions (npm ci --ignore-scripts)", ["ci", "--ignore-scripts", "--prefix", "functions"]);
+    await install("install tooling (npm ci --ignore-scripts)", ["ci", "--ignore-scripts", "--prefix", "tools/deploy"]);
+
+    const firebase = deps.resolveFirebaseCli();
+    must(checkFirebaseRuntime(phase, firebase));
+    const toolsPkgDeploy = must(parseJsonOrRefuse(readText("tools/deploy/package.json"), "tools/deploy/package.json")).value;
+    const toolsLockDeploy = must(parseJsonOrRefuse(readText("tools/deploy/package-lock.json"), "tools/deploy/package-lock.json")).value;
+    must(checkFirebaseCliVersion({
+      declaredVersion: toolsPkgDeploy?.devDependencies?.["firebase-tools"],
+      lockedVersion: toolsLockDeploy?.packages?.["node_modules/firebase-tools"]?.version,
+      installedVersion: firebase.version,
+    }));
+    say(`  ✓ Firebase CLI ${firebase.version} from tools/deploy's lockfile`);
+
+    // Same command as the predeploy hook (prebuild cleans lib first), same
+    // isolated environment. Its output must equal what the build job tested.
+    await install("functions build from this checkout", ["--prefix", "functions", "run", "build"]);
+    const artefact = hashFunctionsPayload();
+    if (artefact.hash !== built.functions.hash) {
+      fail({ code: "ARTIFACT_MISMATCH", message: "functions/lib compiled here differs from the one the build job tested." });
+    }
+    say(`  ✓ Functions payload, compiled here, matches the build manifest — ${artefact.hash.slice(0, 22)}…`);
+
+    let hosting = null;
+    if (phase === "expand") {
+      hosting = webSites.map((site) => {
+        const outDir = path.join(root, site.dir, "build", "web");
+        const index = path.join(outDir, "index.html");
+        const expected = built.hosting[site.name];
+        if (!deps.fs.exists(index)) fail({ code: "HOSTING_ARTIFACT_MISMATCH", message: `${site.name}: no index.html in the downloaded artefact.` });
+        let artifactHash;
+        try { artifactHash = deps.hash.directory(outDir); }
+        catch (e) { fail({ code: "HOSTING_ARTIFACT_MISMATCH", message: `${site.name}: ${e.message}` }); }
+        const indexHash = deps.hash.file(index);
+        if (artifactHash !== expected.artifactHash || indexHash !== expected.indexHash) {
+          fail({ code: "HOSTING_ARTIFACT_MISMATCH", message: `${site.name} build differs from the one the build job produced.` });
+        }
+        return { ...site, outDir, artifactHash, indexHash };
+      });
+      say("  ✓ both web builds match the build manifest");
+    }
+
+    must(await driftVerdict());
+    say("  ✓ no Git drift since the start");
+
+    // Firebase CLI calls (all remote) run with the same allowlisted
+    // environment (REQ-3-GHA-04).
+    const cliEnv = childEnv;
+    const firebaseCall = (args, opts = {}) =>
+      deps.runFirebase(firebase.firebaseCli, args, { timeoutMs: 120_000, env: cliEnv, ...opts });
+
+    if (phase === "expand") {
+      // The target project's registered app config is the authority on the
+      // web config the build used (architect review L8 D1). Before any mutation.
+      for (const site of webSites) {
+        const sdk = await firebaseCall(
+          ["apps:sdkconfig", "web", site.appId, "--project", profile.projectId, "--json"],
+          // Keep the API key in memory for comparison, never surface it.
+          { redact: (value) => value }
+        );
+        if (!sdk.ok) fail({ code: sdk.code, message: `${site.name} SDK config could not be read.` });
+        must(checkWebSdkConfig({
+          response: must(parseJsonOrRefuse(sdk.stdout, `${site.name} SDK config`)).value,
+          apiKey: site.apiKey, appId: site.appId, senderId: site.senderId, projectId: profile.projectId,
+        }));
+      }
+      say("  ✓ web config registered on the target project");
+    }
+
     // ---- remote phases ----------------------------------------------------
     const rulesHash = `sha256:${deps.hash.file(path.join(root, "firestore.rules"))}`;
     const expectedNames = [...deps.exportedNames()].sort();
     if (expectedNames.length === 0) fail({ code: "FUNCTIONS_EXPORTS_EMPTY", message: "No compiled Functions exports found." });
 
-    const store = deps.firestore(profile);
+    // preflight never touches the proof document (prod has none, §6.4).
+    const store = phase === "preflight" ? null : deps.firestore(profile);
     const remote = deps.remoteClient(profile);
     const inspect = deps.inspect;
 
@@ -447,7 +602,24 @@ export async function runDeploy({ argv, deps }) {
       say(`  ✓ ${label}`);
     }
 
-    if (phase === "expand") {
+    if (phase === "preflight") {
+      // REQ-3-PHASE-02: read-only towards the project. What expand would
+      // refuse, it refuses now. It writes locally only functions/lib (rebuild), the lock and promotion-preflight.json
+      // (published as an artefact). Not done here: the explicit IAM
+      // permission check of IAM-02 (the reads below only prove read access).
+      const inventory = await remoteInventory(false);
+      must(checkMigrationSafety({ response: inventory, localEndpoints: await deps.localEndpoints(), profile }));
+      const { deletions } = must(checkDeletionPlan({ response: inventory, expectedNames, profile }));
+      try {
+        for (const site of profile.hosting) await inspect.hosting(remote, site.site);
+        await inspect.rules(remote);
+      } catch (e) {
+        if (e instanceof DeployRefusal) throw e;
+        fail({ code: "REMOTE_READ_FAILED", message: `Read-only preflight could not read the project: ${e.message}` });
+      }
+      say(`  ✓ remote read: ${inventory.result.length} Functions, ${profile.hosting.length} Hosting sites, active Rules` +
+        `${deletions.length ? `; expand would delete: ${deletions.join(", ")}` : ""}`);
+    } else if (phase === "expand") {
       // Capture immutable remote revisions and the old source archives before
       // the first mutation. If any read fails, nothing ships.
       const beforeInventory = await remoteInventory(false);
@@ -586,11 +758,19 @@ export async function runDeploy({ argv, deps }) {
       }
     }
 
+    // REQ-3-PROMO-02: what a successful staging run vouches for, published by
+    // deploy.yml as `promotion-<phase>`. Written only once the phase passed.
+    const promotion = path.join(stateDir, `promotion-${phase}.json`);
+    deps.fs.writeText(promotion, JSON.stringify({
+      project: profile.projectId, profile: profile.name, phase, sha: localSha,
+      functionsArtifactHash: artefact.hash, at: new Date(deps.now()).toISOString(),
+    }, null, 2) + "\n");
+
     const release = deps.lock.release(ownedLockUuid);
     ownedLockUuid = null;
     must(concludeRelease(release));
     say(`\n✅ ${phase} passed — ${localSha.slice(0, 8)} on ${profile.projectId}.`);
-    return { ok: true, phase, project: profile.projectId };
+    return { ok: true, phase, project: profile.projectId, stage: "deploy", promotion };
   } catch (e) {
     // A controlled refusal releases the lock it owns; a crash keeps it, and
     // that asymmetry is deliberate. The ORIGINAL cause keeps top billing.
@@ -640,7 +820,8 @@ export function hashDirectory(dir) {
 /**
  * Reads `{ platform, region, kind }` of every exported Function from the
  * compiled code's `__endpoint` metadata, in a CHILD process (loading the code
- * runs it). Same exposure as firebase-tools' own discovery (REQ-3-GHA-05).
+ * runs it). In the deploy stage this is the lib that stage compiled from its
+ * own checkout: the same code firebase-tools' discovery loads (REQ-3-GHA-05).
  */
 async function readLocalEndpoints(root, env) {
   const script = [
@@ -703,7 +884,9 @@ export function realDeps({ root = ROOT, env = process.env } = {}) {
     runNpm: (npmCli, args, opts) => runNpm(npmCli, args, { cwd: root, redact: redactSecrets, ...opts }),
     resolveFirebaseCli: () => resolveFirebaseCli(path.join(root, "tools", "deploy")),
     runFirebase: (firebaseCli, args, opts) => runFirebase(firebaseCli, args, { cwd: root, redact: redactSecrets, ...opts }),
-    firebaseEnv: () => firebaseChildEnv(env, configHome),
+    // REQ-3-GHA-04: allowlisted variables, empty HOME. Used for npm and the CLI of
+    // the deploy stage (npm and the Firebase CLI), not only the CLI.
+    isolatedEnv: () => firebaseChildEnv(env, configHome),
     flutter: {
       runtime: () => flutterRuntime(env),
       run: (runtime, args, { cwd, timeoutMs }) => runCommand(runtime.dart,
@@ -714,6 +897,7 @@ export function realDeps({ root = ROOT, env = process.env } = {}) {
       functions: (firebaseConfig) => hashFunctionsArtifact(path.join(root, "functions"), functionsIgnoreGlobs(firebaseConfig)),
       directory: hashDirectory,
       file: (file) => createHash("sha256").update(fs.readFileSync(file)).digest("hex"),
+      text: (text) => createHash("sha256").update(String(text), "utf8").digest("hex"),
     },
     exportedNames: () => exportedNames(fs.readFileSync(path.join(root, "functions", "lib", "index.js"), "utf8")),
     localEndpoints: () => readLocalEndpoints(root, env),

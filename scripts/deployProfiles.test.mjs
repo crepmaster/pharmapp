@@ -395,3 +395,99 @@ describe("GHA-04 — Firebase CLI child environment", () => {
     assert.throws(() => firebaseChildEnv(parent, undefined), TypeError);
   });
 });
+
+// ---------------------------------------------------------------------------
+// L3 — build/deploy stage verdicts (REQ-3-GHA-03/04)
+// ---------------------------------------------------------------------------
+import { createHash as l3Hash } from "node:crypto";
+import {
+  checkStage, checkStageIdentity, checkBuildManifest, webDefinesFingerprint, BUILD_MANIFEST_SCHEMA,
+} from "./deployChecks.mjs";
+
+describe("L3 — stage verdicts", () => {
+  const hex = (t) => l3Hash("sha256").update(t, "utf8").digest("hex");
+  const H = "sha256:" + "a".repeat(64);
+  const staging = PROFILES.staging;
+  const good = (over = {}) => ({
+    schema: BUILD_MANIFEST_SCHEMA, project: "mediexchange-staging", profile: "staging", phase: "expand",
+    sha: "d".repeat(40), functions: { hash: H, fileCount: 3 },
+    hosting: { admin: { artifactHash: H, indexHash: "b".repeat(64), definesFingerprint: "fa" },
+      app: { artifactHash: H, indexHash: "b".repeat(64), definesFingerprint: "fb" } },
+    ...over,
+  });
+  const fp = { admin: "fa", app: "fb" };
+  const check = (manifest, webFingerprints = fp) =>
+    checkBuildManifest({ manifest, profile: staging, phase: "expand", sha: "d".repeat(40), webFingerprints });
+
+  test("defines fingerprint ignores key order and changes with any value", () => {
+    const a = webDefinesFingerprint({ B: "2", A: "1" }, hex);
+    assert.equal(a, webDefinesFingerprint({ A: "1", B: "2" }, hex));
+    assert.notEqual(a, webDefinesFingerprint({ A: "1", B: "3" }, hex));
+    assert.notEqual(a, webDefinesFingerprint({ A: "1", B: "2", C: "" }, hex));
+  });
+
+  test("the matching manifest is accepted", () => assert.equal(check(good()).ok, true));
+
+  for (const [label, over] of [
+    ["another schema", { schema: 2 }],
+    ["another project", { project: "mediexchange" }],
+    ["another profile", { profile: "prod" }],
+    ["another phase", { phase: "verify" }],
+    ["another SHA", { sha: "e".repeat(40) }],
+    ["a malformed Functions hash", { functions: { hash: "sha256:xyz" } }],
+    ["no hosting for expand", { hosting: null }],
+    ["one site missing", { hosting: { admin: good().hosting.admin } }],
+    ["a malformed site index hash", { hosting: { ...good().hosting, app: { ...good().hosting.app, indexHash: "zz" } } }],
+  ]) {
+    test(`${label} → BUILD_MANIFEST_MISMATCH`, () => assert.equal(check(good(over)).code, "BUILD_MANIFEST_MISMATCH"));
+  }
+
+  test("other defines → BUILD_MANIFEST_MISMATCH naming the site", () => {
+    const r = check(good(), { admin: "fa", app: "other" });
+    assert.equal(r.code, "BUILD_MANIFEST_MISMATCH");
+    assert.match(r.message, /hosting app defines/);
+  });
+
+  test("absent manifest → BUILD_MANIFEST_MISSING", () => assert.equal(check(null).code, "BUILD_MANIFEST_MISSING"));
+
+  test("stage resolution", () => {
+    assert.deepEqual([checkStage({ stage: undefined, ci: false }).stage], [null]);
+    assert.equal(checkStage({ stage: undefined, ci: true }).code, "STAGE_REQUIRED");
+    assert.equal(checkStage({ stage: "deploy", ci: false }).code, "DEPLOY_STAGE_NOT_IN_CI");
+    assert.equal(checkStage({ stage: "Build", ci: true }).code, "STAGE_UNKNOWN");
+    assert.equal(checkStage({ stage: "build", ci: false }).stage, "build");
+  });
+
+  test("identity per stage: build holds none, deploy holds no OIDC request variable", () => {
+    assert.equal(checkStageIdentity({ stage: "build", env: {} }).ok, true);
+    assert.equal(checkStageIdentity({ stage: "build", env: { GOOGLE_APPLICATION_CREDENTIALS: "" } }).code, "BUILD_HAS_IDENTITY");
+    assert.equal(checkStageIdentity({ stage: "deploy", env: { GOOGLE_APPLICATION_CREDENTIALS: "/x" } }).ok, true);
+    assert.equal(checkStageIdentity({ stage: "deploy", env: { ACTIONS_ID_TOKEN_REQUEST_URL: "" } }).code, "DEPLOY_ENV_NOT_SCRUBBED");
+    // A local preflight is not judged on its environment (unchanged behaviour).
+    assert.equal(checkStageIdentity({ stage: null, env: { ACTIONS_ID_TOKEN_REQUEST_TOKEN: "x" } }).ok, true);
+  });
+});
+
+import { checkPromotionImplemented } from "./deployChecks.mjs";
+import fsL3 from "node:fs";
+
+describe("L3 — prod expand stays refused until the promotion checks exist (review L3, MINEUR F)", () => {
+  test("prod expand is refused even with remote phases opened", () => {
+    const opened = { ...PROFILES.prod, remotePhasesEnabled: true };
+    assert.equal(checkPromotionImplemented({ phase: "expand", profile: opened }).code, "PROMOTION_CHECK_NOT_IMPLEMENTED");
+  });
+  test("it does not block what is allowed today", () => {
+    assert.equal(checkPromotionImplemented({ phase: "expand", profile: PROFILES.staging }).ok, true);
+    assert.equal(checkPromotionImplemented({ phase: "preflight", profile: PROFILES.prod }).ok, true);
+  });
+  test("prod requires promotion, staging does not", () => {
+    assert.equal(PROFILES.prod.promotionRequired, true);
+    assert.equal(PROFILES.staging.promotionRequired, false);
+  });
+  test("runDeploy applies it before the lock and any installation", () => {
+    const src = fsL3.readFileSync(new URL("./deploy.mjs", import.meta.url), "utf8");
+    const call = src.indexOf("must(checkPromotionImplemented({ phase, profile }));");
+    assert.ok(call > 0, "runDeploy does not call checkPromotionImplemented");
+    assert.ok(call < src.indexOf("deps.lock.acquire("), "checked after the lock");
+  });
+});

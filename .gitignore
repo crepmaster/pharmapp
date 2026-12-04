@@ -129,3 +129,7 @@ firebase-export-*/
 # Deployment tooling install (REQ-DEP-ISO-02). Ignored, never tracked:
 # committing it would put the delivery tool's whole tree in every review diff.
 /tools/deploy/node_modules/
+
+# REQ-3-GHA-09: credentials file written by google-github-actions/auth at the
+# workspace root of the deploy job. Holds the OIDC request token in clear.
+/gha-creds-*.json

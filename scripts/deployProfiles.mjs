@@ -90,6 +90,8 @@ export const PROFILES = Object.freeze({
     webConfigEnvPrefix: Object.freeze({ app: "PHARMAPP_STAGING_APP", admin: "PHARMAPP_STAGING_ADMIN" }),
     allowedDeletions: Object.freeze([]),
     requiresRecette: true,
+    // Staging is the source of a promotion, never its target.
+    promotionRequired: false,
     // Remote phases other than preflight may run for this profile.
     remotePhasesEnabled: true,
   }),
@@ -117,6 +119,8 @@ export const PROFILES = Object.freeze({
     // REQ-3-DEL-03: empty in step 3.
     allowedDeletions: Object.freeze([]),
     requiresRecette: false,
+    // REQ-3-PROMO-02/04: an expand must be promoted from staging.
+    promotionRequired: true,
     // D5: no application or data mutation of prod in step 3, and the proof
     // location is undecided (§6.4). expand / contract / verify refuse until
     // step 4 flips this in a reviewed change.

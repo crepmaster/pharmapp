@@ -114,8 +114,10 @@ export function checkProject(project) {
  * `PHARMAPP_DEPLOY_ENVIRONMENT` is set by the workflow from the same
  * expression as the job's `environment:` (GitHub exposes no variable for it).
  */
-export function checkRunContext({ phase, profile, env }) {
-  if (phase === "preflight") return accept({ ci: env?.GITHUB_ACTIONS === "true" });
+export function checkRunContext({ phase, profile, env, stage = null }) {
+  // A preflight's deploy stage reads the project with an identity
+  // (REQ-3-PHASE-02): it gets the same guard as the mutating phases.
+  if (phase === "preflight" && stage !== "deploy") return accept({ ci: env?.GITHUB_ACTIONS === "true" });
   if (env?.GITHUB_ACTIONS !== "true") {
     return refuse("NOT_IN_CI", `Phase '${phase}' runs only in GitHub Actions (deploy.yml). Locally, only 'preflight' is allowed.`);
   }
@@ -140,6 +142,125 @@ export function checkRemotePhaseEnabled({ phase, profile }) {
     `Phase '${phase}' is not enabled for profile '${profile.name}' (step-3 contract D5: no ` +
       `application mutation of production before step 4).`
   );
+}
+
+/**
+ * REQ-3-PROMO-02/04 and REQ-3-PROD-03 are not implemented yet (no promotion
+ * check against the staging runs, no rollback upload before the first
+ * mutation). Until they are, an expand of a profile that requires promotion
+ * is refused HERE, independently of `remotePhasesEnabled`: flipping that flag
+ * alone must not open an unchecked production expand (architect review L3,
+ * MINEUR F). Remove this refusal in the change that implements them.
+ */
+export function checkPromotionImplemented({ phase, profile }) {
+  if (phase === "expand" && profile.promotionRequired === true) {
+    return refuse(
+      "PROMOTION_CHECK_NOT_IMPLEMENTED",
+      `Expand of profile '${profile.name}' needs the promotion checks (REQ-3-PROMO-02/04) and the ` +
+        `pre-mutation rollback upload (REQ-3-PROD-03), which are not implemented.`
+    );
+  }
+  return accept();
+}
+
+/**
+ * REQ-3-GHA-03/04 — a CI run is split in two stages, each its own job:
+ *   build   no identity: installs with scripts, tests, builds, hashes, and
+ *           writes the build manifest the deploy stage will hold it to;
+ *   deploy  the only stage with an identity: installs with --ignore-scripts,
+ *           checks the artefact against the manifest, talks to the project.
+ * Locally, only `preflight` runs (REQ-3-RUN-01) and it runs as one piece
+ * with no identity and no remote access: `stage` stays null.
+ */
+export const STAGES = Object.freeze(["build", "deploy"]);
+
+export function checkStage({ stage, ci }) {
+  if (stage === undefined || stage === null) {
+    if (ci) return refuse("STAGE_REQUIRED", "In GitHub Actions, give --stage=build or --stage=deploy (one job each).");
+    return accept({ stage: null });
+  }
+  if (!STAGES.includes(stage)) {
+    return refuse("STAGE_UNKNOWN", `Unknown stage '${stage}'. Known stages: ${STAGES.join(", ")}.`);
+  }
+  if (stage === "deploy" && !ci) {
+    return refuse("DEPLOY_STAGE_NOT_IN_CI", "The deploy stage carries an identity; it runs only in deploy.yml.");
+  }
+  return accept({ stage });
+}
+
+/** Variables that carry, or can mint, an identity in a GitHub job. */
+export const OIDC_REQUEST_VARS = Object.freeze(["ACTIONS_ID_TOKEN_REQUEST_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_URL"]);
+
+/**
+ * The build stage must have no identity at all; the deploy stage must have
+ * been started with the OIDC request variables and GITHUB_TOKEN removed
+ * (`env -u …` in deploy.yml), so neither this process nor anything it loads
+ * in-process reads them from the environment.
+ *
+ * Honest limit (REQ-3-GHA-05): google-github-actions/auth writes the OIDC
+ * request token and URL IN CLEAR into the credentials file named by
+ * GOOGLE_APPLICATION_CREDENTIALS (src/client/workload_identity_federation.ts
+ * at the pinned SHA). Whatever can read that file can mint tokens until the
+ * job ends. Removing the variables narrows the exposure; it does not close it.
+ */
+export function checkStageIdentity({ stage, env }) {
+  if (stage === "build") {
+    const present = [...OIDC_REQUEST_VARS, "GOOGLE_APPLICATION_CREDENTIALS"].filter((k) => env?.[k] !== undefined);
+    if (present.length) {
+      return refuse("BUILD_HAS_IDENTITY", `The build stage must run without identity; found ${present.join(", ")}.`);
+    }
+  }
+  if (stage === "deploy") {
+    const present = [...OIDC_REQUEST_VARS, "GITHUB_TOKEN"].filter((k) => env?.[k] !== undefined);
+    if (present.length) {
+      return refuse("DEPLOY_ENV_NOT_SCRUBBED", `Start the deploy stage without ${present.join(", ")} (env -u in deploy.yml).`);
+    }
+  }
+  return accept();
+}
+
+/** Version of the build manifest layout; bumped on any shape change. */
+export const BUILD_MANIFEST_SCHEMA = 1;
+
+/**
+ * Canonical fingerprint of a site's dart-defines: sorted `KEY=value` lines.
+ * The manifest stores this, not the values: the deploy stage recomputes it
+ * from the same repository variables and compares.
+ */
+export function webDefinesFingerprint(defines, hashHex) {
+  const canonical = Object.keys(defines).sort().map((k) => `${k}=${defines[k]}`).join("\n");
+  return `sha256:${hashHex(canonical)}`;
+}
+
+/**
+ * REQ-3-GHA-04 — the deploy stage accepts the build job's output only if the
+ * manifest names this very run: same project, profile, phase and SHA, and,
+ * for expand, the same web defines for every site of the profile.
+ */
+export function checkBuildManifest({ manifest, profile, phase, sha, webFingerprints = null }) {
+  if (!manifest || typeof manifest !== "object") {
+    return refuse("BUILD_MANIFEST_MISSING", "No build manifest: the deploy stage runs only on the build job's artefact.");
+  }
+  const mismatches = [];
+  if (manifest.schema !== BUILD_MANIFEST_SCHEMA) mismatches.push(`schema ${manifest.schema}`);
+  if (manifest.project !== profile.projectId) mismatches.push(`project ${manifest.project}`);
+  if (manifest.profile !== profile.name) mismatches.push(`profile ${manifest.profile}`);
+  if (manifest.phase !== phase) mismatches.push(`phase ${manifest.phase}`);
+  if (manifest.sha !== sha) mismatches.push(`sha ${String(manifest.sha).slice(0, 8)}`);
+  if (!/^sha256:[0-9a-f]{64}$/.test(String(manifest.functions?.hash ?? ""))) mismatches.push("functions hash");
+  if (webFingerprints) {
+    for (const site of profile.hosting) {
+      const entry = manifest.hosting?.[site.name];
+      if (!entry) { mismatches.push(`hosting ${site.name} absent`); continue; }
+      if (entry.definesFingerprint !== webFingerprints[site.name]) mismatches.push(`hosting ${site.name} defines`);
+      if (!/^sha256:[0-9a-f]{64}$/.test(String(entry.artifactHash ?? ""))) mismatches.push(`hosting ${site.name} hash`);
+      if (!/^[0-9a-f]{64}$/.test(String(entry.indexHash ?? ""))) mismatches.push(`hosting ${site.name} index`);
+    }
+  }
+  if (mismatches.length) {
+    return refuse("BUILD_MANIFEST_MISMATCH", `The build manifest does not describe this run: ${mismatches.join(", ")}.`);
+  }
+  return accept({ manifest });
 }
 
 /**
@@ -974,8 +1095,14 @@ export function checkFirebaseRuntime(phase, resolution) {
   return accept({ required: true, version: resolution.version ?? null });
 }
 
-export function checkRequiredTools(phase, available) {
-  const required = PHASE_REQUIRED_TOOLS[phase] ?? [];
+/**
+ * The deploy stage neither tests nor builds: no emulator (Java), no Flutter.
+ * It needs Node and npm to install, run the CLI and its predeploy hook.
+ */
+export const DEPLOY_STAGE_REQUIRED_TOOLS = Object.freeze(["node", "npm"]);
+
+export function checkRequiredTools(phase, available, stage = null) {
+  const required = stage === "deploy" ? DEPLOY_STAGE_REQUIRED_TOOLS : PHASE_REQUIRED_TOOLS[phase] ?? [];
   const missing = required.filter((t) => !available?.[t]);
   if (missing.length) {
     return refuse(
