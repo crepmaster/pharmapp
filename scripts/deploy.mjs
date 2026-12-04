@@ -25,7 +25,8 @@
  *
  *   preflight  no mutation — builds, verifies and tests locally
  *   expand     additive: Functions, verify online, Hosting
- *   contract   restrictive: Rules only, once a matching expand is PROVEN
+ *   recette    staging only: repair, reseed, sale + exchange, receipt (L5)
+ *   contract   restrictive: Rules only, once a matching expand AND recette are PROVEN
  *   verify     post-deployment checks, no mutation
  *
  * Outside `preflight`, a phase runs only from deploy.yml on main, in the
@@ -84,6 +85,7 @@ import {
   parseJsonOrRefuse,
   buildManifest,
   redactSecrets,
+  recettePasswords,
 } from "./deployChecks.mjs";
 import { acquireLock, readLock, releaseOwnLock, releaseLockManually } from "./deployLock.mjs";
 import {
@@ -104,6 +106,7 @@ import {
   inspectHosting,
   inspectRules,
 } from "./deployRemoteProof.mjs";
+import { runRecette, applyReseedInTx } from "./deployRecette.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -578,10 +581,15 @@ export async function runDeploy({ argv, deps }) {
       catch (e) { return fail({ code: "REMOTE_PROOF_UNREADABLE", message: `Cannot read the deployment proof: ${e.message}` }); }
     }
 
-    async function demoRecette(verifiedAt) {
-      // L5 replaces this local receipt by a Firestore one (REQ-3-RECETTE-01).
-      const rel = `.deploy/recette-${localSha.slice(0, 8)}.json`;
-      const receipt = must(parseJsonOrRefuse(deps.fs.readText(path.join(stateDir, `recette-${localSha.slice(0, 8)}.json`)), rel)).value;
+    async function demoRecette(proof) {
+      // REQ-3-RECETTE-01: the receipt lives in the proof document, written by
+      // the recette phase of this very SHA. An expand rewrites the whole
+      // document, so a receipt older than the current expand cannot survive.
+      const receipt = proof?.recette;
+      if (receipt?.gitSha !== localSha) {
+        fail({ code: "DEMO_RECETTE_MISSING", message: "Contract requires the recette receipt of this SHA in the proof document; run the recette phase." });
+      }
+      const verifiedAt = proof.writtenAt;
       if (![receipt?.saleProposalId, receipt?.exchangeProposalId]
         .every((id) => typeof id === "string" && /^[A-Za-z0-9_-]{4,}$/.test(id))) {
         fail({ code: "DEMO_RECETTE_MISSING", message: "The demo receipt must name both proposal IDs." });
@@ -731,8 +739,10 @@ export async function runDeploy({ argv, deps }) {
           fail({ code: "HOSTING_BUNDLE_MOVED", message: `${site.name} Hosting release differs from the verified expand.` });
         }
       }
-      if (phase === "contract") {
-        await demoRecette(proof.writtenAt);
+      if (phase === "recette") {
+        await runRecette({ profile, sha: localSha, proof, io: deps.recette(profile, store), say, fail });
+      } else if (phase === "contract") {
+        await demoRecette(proof);
         const beforeRules = await inspect.rules(remote);
         if (beforeRules.ruleset !== proof.rulesBefore?.ruleset) {
           fail({ code: "RULES_MOVED_SINCE_EXPAND", message: "Active Rules changed since expand; contract requires a new review." });
@@ -861,7 +871,7 @@ export function realDeps({ root = ROOT, env = process.env } = {}) {
     pid: process.pid,
     hostname: os.hostname(),
     now: () => Date.now(),
-    say: (line = "") => console.log(redactSecrets(String(line))),
+    say: (line = "") => console.log(redactSecrets(String(line), recettePasswords(env))),
     fs: {
       readText: (file) => { try { return fs.readFileSync(file, "utf8"); } catch { return null; } },
       writeText: (file, text) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text); },
@@ -931,6 +941,126 @@ export function realDeps({ root = ROOT, env = process.env } = {}) {
         },
       };
     },
+    // L5: the recette's only door to the project. Admin reads, Admin writes
+    // limited to the reseed transaction (marker re-checked inside it), and
+    // the real callables / client Rules under the fixture accounts' tokens.
+    recette: (profile, store) => {
+      const fx = profile.recette;
+      if (!fx || !firestoreHandle) {
+        throw new DeployRefusal({ code: "RECETTE_NOT_CONFIGURED", message: `Profile '${profile.name}' has no recette fixtures.` });
+      }
+      const { db } = firestoreHandle;
+      const apiKey = env[fx.apiKeyEnv];
+      const roles = ["seller", "buyer", "courier"];
+      async function request(url, init = {}) {
+        const response = await fetch(url, { ...init, signal: AbortSignal.timeout(60_000) });
+        const body = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(`HTTP ${response.status}: ${body.error?.message ?? body.error?.status ?? "request failed"}`);
+        return body;
+      }
+      const get = async (p) => { const s = await db.doc(p).get(); return s.exists ? s.data() : null; };
+      const list = async (q) => (await q.get()).docs.map((d) => ({ id: d.id, ...d.data() }));
+      const docUrl = (p) => `https://firestore.googleapis.com/v1/projects/${profile.projectId}/databases/(default)/documents/${p}`;
+      // The seller publishes (or withdraws) its lot itself, through client
+      // Rules, as the app does; the Admin read-back proves it persisted.
+      async function setPublication(token, lotId, published) {
+        const url = new URL(docUrl(`pharmacy_inventory/${lotId}`));
+        // A withdrawal touches only the flag: maxExchangeQuantity is left as is.
+        const fields = published ? ["availableForExchange", "maxExchangeQuantity"] : ["availableForExchange"];
+        for (const field of [...fields.map((f) => `availabilitySettings.${f}`), "updatedAt"]) {
+          url.searchParams.append("updateMask.fieldPaths", field);
+        }
+        await request(url, {
+          method: "PATCH", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ fields: {
+            availabilitySettings: { mapValue: { fields: {
+              availableForExchange: { booleanValue: published },
+              ...(published ? { maxExchangeQuantity: { integerValue: "10" } } : {}),
+            } } },
+            updatedAt: { timestampValue: new Date().toISOString() },
+          } }),
+        });
+        const after = await get(`pharmacy_inventory/${lotId}`);
+        if (after?.availabilitySettings?.availableForExchange !== published) {
+          throw new Error(`${published ? "Publication" : "Withdrawal"} did not persist through client Rules.`);
+        }
+      }
+      async function fixtureState() {
+        const state = { users: {}, profiles: {}, wallets: {}, lots: {} };
+        for (const role of roles) {
+          state.users[role] = await get(`users/${fx.uids[role]}`);
+          state.profiles[role] = await get(`${role === "courier" ? "couriers" : "pharmacies"}/${fx.uids[role]}`);
+          state.wallets[role] = await get(`wallets/${fx.uids[role]}`);
+        }
+        for (const role of ["seller", "buyer"]) state.lots[role] = await get(`pharmacy_inventory/${fx.lots[role]}`);
+        return state;
+      }
+      return {
+        now: () => Date.now(),
+        signIn: async (role) => {
+          const email = env[`${fx.credentialsEnvPrefix}_${role.toUpperCase()}_EMAIL`];
+          const password = env[`${fx.credentialsEnvPrefix}_${role.toUpperCase()}_PASSWORD`];
+          if (!apiKey || !email || !password) {
+            throw new Error(`${fx.apiKeyEnv} and ${fx.credentialsEnvPrefix}_${role.toUpperCase()}_EMAIL/_PASSWORD must be set.`);
+          }
+          const r = await request(`https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=${encodeURIComponent(apiKey)}`, {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ email, password, returnSecureToken: true }),
+          });
+          if (r.localId !== fx.uids[role] || typeof r.idToken !== "string") throw new Error("signed-in UID differs from the profile's fixture UID.");
+          return r.idToken;
+        },
+        call: async (name, token, data) => {
+          const r = await request(`${fx.functionsBaseUrl}/${name}`, {
+            method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+            body: JSON.stringify({ data }),
+          });
+          if (!Object.hasOwn(r, "result")) throw new Error("callable response has no result.");
+          return r.result;
+        },
+        read: get,
+        inFlight: async () => {
+          const pharmacies = [fx.uids.seller, fx.uids.buyer];
+          const proposals = new Map();
+          const deliveries = new Map();
+          for (const field of ["fromPharmacyId", "toPharmacyId"]) {
+            for (const uid of pharmacies) {
+              for (const p of await list(db.collection("exchange_proposals").where(field, "==", uid))) proposals.set(p.id, p);
+              for (const d of await list(db.collection("deliveries").where(field, "==", uid))) deliveries.set(d.id, d);
+            }
+          }
+          for (const d of await list(db.collection("deliveries").where("courierId", "==", fx.uids.courier))) deliveries.set(d.id, d);
+          for (const p of proposals.values()) {
+            if (typeof p.deliveryId !== "string" || deliveries.has(p.deliveryId)) continue;
+            const d = await get(`deliveries/${p.deliveryId}`);
+            if (d) deliveries.set(p.deliveryId, { id: p.deliveryId, ...d });
+          }
+          return { proposals: [...proposals.values()], deliveries: [...deliveries.values()] };
+        },
+        fixtureState,
+        reseed: (writes) => db.runTransaction((tx) => applyReseedInTx({ tx, db, writes, marker: fx.marker })),
+        publishLot: (token, lotId) => setPublication(token, lotId, true),
+        unpublishLot: (token, lotId) => setPublication(token, lotId, false),
+        readLotAsClient: async (token, lotId) => {
+          const item = await request(docUrl(`pharmacy_inventory/${lotId}`), { headers: { Authorization: `Bearer ${token}` } });
+          if (item.fields?.pharmacyId?.stringValue !== fx.uids.seller ||
+              item.fields?.availabilitySettings?.mapValue?.fields?.availableForExchange?.booleanValue !== true) {
+            throw new Error("The buyer cannot read the published seller lot through client Rules.");
+          }
+        },
+        snapshot: async () => {
+          const state = await fixtureState();
+          const inventory = {};
+          for (const role of ["seller", "buyer"]) {
+            inventory[role] = await list(db.collection("pharmacy_inventory").where("pharmacyId", "==", fx.uids[role]));
+          }
+          return { wallets: state.wallets, lots: state.lots, inventory };
+        },
+        clearReceipt: () => store.updateProof({ recette: firestoreHandle.FieldValue.delete() }),
+        progress: (data) => store.updateProof({ recetteProgress: data }),
+        receipt: (data) => store.updateProof({ recette: data }),
+      };
+    },
     remoteClient: (profile) => {
       const { applicationDefault } = fromFunctions("firebase-admin/app");
       return remoteClient(applicationDefault(), profile);
@@ -950,7 +1080,7 @@ export function realDeps({ root = ROOT, env = process.env } = {}) {
 
 function printRefusal(verdict) {
   console.error("\n❌ REFUSED [" + verdict.code + "]\n");
-  console.error("   " + redactSecrets(String(verdict.message)).split("\n").join("\n   "));
+  console.error("   " + redactSecrets(String(verdict.message), recettePasswords(process.env)).split("\n").join("\n   "));
   console.error("");
 }
 

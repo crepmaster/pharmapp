@@ -10,8 +10,8 @@
  * through CODEOWNERS review (D8/D9) like any other code.
  */
 
-/** Phases each profile accepts (REQ-3-PHASE-01). `recette` arrives with L5. */
-const STAGING_PHASES = Object.freeze(["preflight", "expand", "contract", "verify"]);
+/** Phases each profile accepts (REQ-3-PHASE-01). */
+const STAGING_PHASES = Object.freeze(["preflight", "expand", "recette", "contract", "verify"]);
 const PROD_PHASES = Object.freeze(["preflight", "expand", "contract", "verify"]);
 
 /** Every phase name any profile may accept, for argument validation. */
@@ -89,7 +89,42 @@ export const PROFILES = Object.freeze({
     // Repository variables (D12) holding the public web config, per site.
     webConfigEnvPrefix: Object.freeze({ app: "PHARMAPP_STAGING_APP", admin: "PHARMAPP_STAGING_ADMIN" }),
     allowedDeletions: Object.freeze([]),
-    requiresRecette: true,
+    // L5 (REQ-3-RECETTE-01/02): the fixtures the recette phase drives. UIDs
+    // and lot IDs are the deterministic ones prepareDemoStaging.mjs gives in
+    // its `create` mode ONLY: in `existing` mode it neither uses these UIDs
+    // nor marks users/profiles with `demoFixture`, and every recette refuses
+    // (RECETTE_FIXTURE_MISSING). A sign-in returning another UID, or a
+    // document without this marker, refuses. Emails and passwords are GitHub environment secrets, injected
+    // into the recette step only (REQ-3-GHA-08), never versioned.
+    recette: Object.freeze({
+      marker: "ordre-2026-09-28",
+      uids: Object.freeze({
+        seller: "demo-ordre-2026-09-28-seller",
+        buyer: "demo-ordre-2026-09-28-buyer",
+        courier: "demo-ordre-2026-09-28-courier",
+      }),
+      lots: Object.freeze({ seller: "demo-ordre-2026-09-28-seller-lot", buyer: "demo-ordre-2026-09-28-buyer-lot" }),
+      medicines: Object.freeze({ seller: "paracetamol-syrup-120mg-5ml", buyer: "ibuprofen-400mg" }),
+      currency: "GHS",
+      // Minor-unit decimals of GHS, as system_config.currencies.GHS.decimals:
+      // the exchange fee is split in minor units (acceptExchangeProposal). A
+      // mismatch refuses (RECETTE_WALLET_DELTA), it never passes silently.
+      currencyDecimals: 2,
+      // Pharmacy wallets store major x 100: GHS 1,200.
+      minWalletUnits: 120000,
+      lotStock: Object.freeze({ seller: 50, buyer: 40 }),
+      // What one recette consumes from each source lot.
+      lotNeeds: Object.freeze({ seller: 5, buyer: 4 }),
+      trades: Object.freeze({
+        purchase: Object.freeze({ quantity: 2, pricePerUnit: 15.5, totalPrice: 31 }),
+        exchange: Object.freeze({ quantity: 3, exchangeQuantity: 4 }),
+      }),
+      // Reviewed staging city fees (GHS, major units); a change refuses.
+      courierFees: Object.freeze({ purchase: 20, exchange: 24 }),
+      credentialsEnvPrefix: "PHARMAPP_RECETTE",
+      apiKeyEnv: "PHARMAPP_STAGING_APP_API_KEY",
+      functionsBaseUrl: "https://europe-west1-mediexchange-staging.cloudfunctions.net",
+    }),
     // Staging is the source of a promotion, never its target.
     promotionRequired: false,
     // Remote phases other than preflight may run for this profile.
@@ -118,7 +153,12 @@ export const PROFILES = Object.freeze({
     webConfigEnvPrefix: Object.freeze({ app: "PHARMAPP_PROD_APP", admin: "PHARMAPP_PROD_ADMIN" }),
     // REQ-3-DEL-03: empty in step 3.
     allowedDeletions: Object.freeze([]),
-    requiresRecette: false,
+    // No recette runs in prod. `contract` nevertheless demands a recette
+    // receipt of the SHA for EVERY profile (deploy.mjs demoRecette): what a
+    // prod contract must accept instead (the staging receipt of the promoted
+    // SHA, PROMO-02/04) is a step-4 decision. Do not add a per-profile switch
+    // that lets prod skip it.
+    recette: null,
     // REQ-3-PROMO-02/04: an expand must be promoted from staging.
     promotionRequired: true,
     // D5: no application or data mutation of prod in step 3, and the proof

@@ -38,6 +38,7 @@ on:
         options:
           - preflight
           - expand
+          - recette
           - contract
           - verify
       sha:
@@ -239,6 +240,7 @@ jobs:
       # until the job ends. Anything run in this job that reads that file has
       # that power (REQ-3-GHA-05 residual).
       - name: Deploy stage
+        if: env.PHASE != 'recette'
         env:
           PHARMAPP_STAGING_APP_API_KEY: ${{ vars.PHARMAPP_STAGING_APP_API_KEY }}
           PHARMAPP_STAGING_APP_APP_ID: ${{ vars.PHARMAPP_STAGING_APP_APP_ID }}
@@ -252,6 +254,29 @@ jobs:
           PHARMAPP_PROD_ADMIN_API_KEY: ${{ vars.PHARMAPP_PROD_ADMIN_API_KEY }}
           PHARMAPP_PROD_ADMIN_APP_ID: ${{ vars.PHARMAPP_PROD_ADMIN_APP_ID }}
           PHARMAPP_PROD_ADMIN_SENDER_ID: ${{ vars.PHARMAPP_PROD_ADMIN_SENDER_ID }}
+        run: >-
+          env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL -u GITHUB_TOKEN
+          npm run deploy -- "$PHASE" --project="$PROJECT" --stage=deploy
+
+      # L5. Same command; the fixture accounts' credentials are environment
+      # secrets of `staging`, injected into THIS step only (REQ-3-GHA-08).
+      # The `npm run deploy` below and the deployer process itself hold them
+      # (it signs the fixture accounts in), and so do git and the tool probes
+      # it starts (java -version, npm --version), which inherit the step
+      # environment. The npm installs and Firebase CLI calls the deployer
+      # starts do NOT: they get the allowlisted environment. The deployer
+      # redacts the passwords by value in what it prints; GitHub masks
+      # secrets in the log as well.
+      - name: Recette stage (staging only)
+        if: env.PHASE == 'recette' && env.PHARMAPP_DEPLOY_ENVIRONMENT == 'staging'
+        env:
+          PHARMAPP_STAGING_APP_API_KEY: ${{ vars.PHARMAPP_STAGING_APP_API_KEY }}
+          PHARMAPP_RECETTE_SELLER_EMAIL: ${{ secrets.PHARMAPP_RECETTE_SELLER_EMAIL }}
+          PHARMAPP_RECETTE_SELLER_PASSWORD: ${{ secrets.PHARMAPP_RECETTE_SELLER_PASSWORD }}
+          PHARMAPP_RECETTE_BUYER_EMAIL: ${{ secrets.PHARMAPP_RECETTE_BUYER_EMAIL }}
+          PHARMAPP_RECETTE_BUYER_PASSWORD: ${{ secrets.PHARMAPP_RECETTE_BUYER_PASSWORD }}
+          PHARMAPP_RECETTE_COURIER_EMAIL: ${{ secrets.PHARMAPP_RECETTE_COURIER_EMAIL }}
+          PHARMAPP_RECETTE_COURIER_PASSWORD: ${{ secrets.PHARMAPP_RECETTE_COURIER_PASSWORD }}
         run: >-
           env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL -u GITHUB_TOKEN
           npm run deploy -- "$PHASE" --project="$PROJECT" --stage=deploy

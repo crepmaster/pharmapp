@@ -19,7 +19,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { runDeploy, DeployRefusal, MUTATING_FIREBASE_COMMANDS } from "./deploy.mjs";
-import { DEPLOY_WORKFLOW_REF } from "./deployProfiles.mjs";
+import { DEPLOY_WORKFLOW_REF, PROFILES } from "./deployProfiles.mjs";
+import { world as recetteWorld, io as recetteIo } from "./deployRecette.sim.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, "..");
@@ -193,6 +194,18 @@ function harness({
       proposalWithDelivery: async () => ({ proposal: null, delivery: null, ledger: [] }),
       };
     },
+    // L5: the recette io. Its own behaviour is tested in deployRecette.test.mjs;
+    // here a sign-in that fails proves the wiring and the ordering. As in
+    // realDeps, the receipt doors write through the proof store.
+    recette: (profile, store) => {
+      calls.push(`recette.open ${profile.name}`);
+      assert.equal(typeof store?.updateProof, "function", "the recette did not get the proof store");
+      return {
+        now: () => 1_700_000_000_000,
+        clearReceipt: async () => { calls.push("recette.clearReceipt"); await store.updateProof({ recette: null }); },
+        signIn: async (role) => { calls.push(`recette.signIn ${role}`); throw new Error("no credentials in tests"); },
+      };
+    },
     remoteClient: () => ({ bucketVersioning: async () => true }),
     inspect: {
       functionSet: async (_c, names) => { calls.push(`inspect.functions ${names.join(",")}`); return names.map((name) => ({ name, revision: "r", uri: "https://x", source: { bucket: "b" }, artifactHash: HASH })); },
@@ -306,9 +319,9 @@ describe("P1 — profile and run-context refusals happen before anything runs", 
     }
   });
 
-  test("phase unknown to the profile → PHASE_UNKNOWN (recette arrives with L5)", async () => {
-    const h = harness({ env: CI_STAGING });
-    assert.equal((await refusal(["recette", STAGING, "--stage=build"], h)).code, "PHASE_UNKNOWN");
+  test("recette is a staging-only phase: prod → PHASE_UNKNOWN before anything runs (L5)", async () => {
+    const h = harness({ env: { ...CI_STAGING, PHARMAPP_DEPLOY_ENVIRONMENT: "production" } });
+    assert.equal((await refusal(["recette", "--project=mediexchange", "--stage=build"], h)).code, "PHASE_UNKNOWN");
     assert.deepEqual(h.calls, []);
   });
 
@@ -707,5 +720,85 @@ describe("P1 — positive paths", () => {
     const promotion = JSON.parse(h.written.get(path.join(STATE, "promotion-expand.json")));
     assert.deepEqual([promotion.sha, promotion.functionsArtifactHash, promotion.project], [SHA, HASH, "mediexchange-staging"]);
     assert.equal(h.isLocked(), false);
+  });
+});
+
+describe("L5 — recette phase wiring and the receipt contract reads", () => {
+  async function expanded() {
+    const h = harness();
+    await buildJob(h);
+    await deployJob(h);
+    return h;
+  }
+
+  test("staging recette: same remote checks as contract, then the recette io; its only write before sign-in is clearing the receipt", async () => {
+    const h = await expanded();
+    const before = h.mutations.length;
+    await buildJob(h, "recette");
+    const e = await deployRefusal(h, "recette");
+    assert.equal(e.code, "RECETTE_SIGN_IN_FAILED");
+    assertSequence(h.stageCalls(), ["npm --prefix functions run build", "hash.functions", "firestore.open", "firestore.getProof",
+      "firebase functions:list", "fetch https://europe-west1-mediexchange-staging.cloudfunctions.net/health",
+      "inspect.functions", "inspect.hosting", "recette.open staging", "recette.clearReceipt", "firestore.updateProof", "recette.signIn seller"]);
+    assert.deepEqual(h.mutations.slice(before), ["firestore.updateProof"], "only the receipt was cleared");
+    assert.equal(h.stageCalls().some((c) => c.startsWith("firebase deploy")), false);
+    assert.equal(h.isLocked(), false, "the refusal released the lock");
+  });
+
+  // The receipt doors (clearReceipt / progress / receipt) are this test's
+  // own, as in realDeps but with null instead of FieldValue.delete(); the
+  // three realDeps lines are proven on staging only (L4).
+  test("a recette that succeeds through runDeploy: receipt in the proof, promotion-recette.json, lock released, then contract finds this SHA's receipt", async () => {
+    const h = await expanded();
+    const w = recetteWorld();
+    h.deps.recette = (profile, store) => ({
+      ...recetteIo(w),
+      clearReceipt: () => store.updateProof({ recette: null }),
+      progress: (data) => store.updateProof({ recetteProgress: data }),
+      receipt: (data) => store.updateProof({ recette: data }),
+    });
+    await buildJob(h, "recette");
+    const r = await deployJob(h, "recette");
+    assert.deepEqual([r.ok, r.phase], [true, "recette"]);
+    const stored = (await h.deps.firestore(PROFILES.staging).getProof()).recette;
+    assert.equal(stored.gitSha, SHA);
+    assert.equal(w.proposals.get(stored.saleProposalId).status, "completed");
+    const promotion = JSON.parse(h.written.get(path.join(STATE, "promotion-recette.json")));
+    assert.deepEqual([promotion.phase, promotion.sha], ["recette", SHA]);
+    assert.equal(h.isLocked(), false);
+    assert.equal(h.stageCalls().some((c) => c.startsWith("firebase deploy")), false, "a recette deploys nothing");
+    // contract gets past DEMO_RECETTE_MISSING (receipt of this SHA found) and
+    // reads the named trades; the fake store has none, hence this refusal.
+    // It does NOT prove contract accepts a real recette.
+    await buildJob(h, "contract");
+    assert.equal((await deployRefusal(h, "contract")).code, "SALE_RECETTE_INCOMPLETE");
+  });
+
+  test("contract without a recette receipt in the proof → DEMO_RECETTE_MISSING before the Rules deploy", async () => {
+    const h = await expanded();
+    const before = h.mutations.length;
+    await buildJob(h, "contract");
+    assert.equal((await deployRefusal(h, "contract")).code, "DEMO_RECETTE_MISSING");
+    assert.equal(h.mutations.length, before);
+  });
+
+  test("contract with a receipt of another SHA → DEMO_RECETTE_MISSING (a local file no longer counts)", async () => {
+    const h = await expanded();
+    await h.deps.firestore(PROFILES.staging).updateProof({ recette: { gitSha: "b".repeat(40), saleProposalId: "sale1", exchangeProposalId: "exch1" } });
+    h.deps.fs.writeText(path.join(STATE, `recette-${SHA.slice(0, 8)}.json`), JSON.stringify({ saleProposalId: "sale1", exchangeProposalId: "exch1" }));
+    const before = h.mutations.length;
+    await buildJob(h, "contract");
+    assert.equal((await deployRefusal(h, "contract")).code, "DEMO_RECETTE_MISSING");
+    assert.equal(h.mutations.length, before);
+  });
+
+  test("contract with this SHA's receipt reads the named trades from Firestore", async () => {
+    const h = await expanded();
+    await h.deps.firestore(PROFILES.staging).updateProof({ recette: { gitSha: SHA, saleProposalId: "sale1", exchangeProposalId: "exch1" } });
+    const before = h.mutations.length;
+    await buildJob(h, "contract");
+    // The fake store has no such trades: the receipt was consumed, the trades refused.
+    assert.equal((await deployRefusal(h, "contract")).code, "SALE_RECETTE_INCOMPLETE");
+    assert.equal(h.mutations.length, before + 0);
   });
 });

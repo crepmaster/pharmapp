@@ -997,7 +997,7 @@ export const PHASE_REQUIRED_TOOLS = Object.freeze({
   // Every phase repeats the Rules emulator gate. Expand also builds both web
   // targets before any remote mutation.
   expand: ["node", "npm", "java", "flutter"],
-  // `recette` is a known phase name for L5; no profile enables it yet.
+  // L5: staging only (profile phases).
   recette: ["node", "npm", "java"],
   contract: ["node", "npm", "java"],
   verify: ["node", "npm", "java"],
@@ -1304,8 +1304,19 @@ export function buildManifest({
 }
 
 /** Anything resembling a credential must never reach a log or a manifest. */
-export function redactSecrets(text) {
+/**
+ * REQ-3-GHA-08: the recette passwords (environment secrets) have no
+ * recognisable shape, so they are redacted by value.
+ */
+export function recettePasswords(env) {
+  return Object.entries(env ?? {})
+    .filter(([k, v]) => /^PHARMAPP_RECETTE_[A-Z]+_PASSWORD$/.test(k) && typeof v === "string" && v.length >= 6)
+    .map(([, v]) => v);
+}
+
+export function redactSecrets(text, literals = []) {
   if (typeof text !== "string") return text;
+  for (const value of literals) text = text.split(value).join("[REDACTED_PASSWORD]");
   return text
     .replace(/AIza[0-9A-Za-z_\-]{20,}/g, "[REDACTED_API_KEY]")
     // REQ-3-GHA-08: Google OAuth access tokens and JWTs (OIDC, STS).

@@ -181,6 +181,26 @@ const PROBLEMS = {
     if (/rev-list[^\n]*\|\s*grep/.test(floor)) bad.push("rev-list piped into grep under pipefail");
     return bad;
   },
+  "recette secrets reach only the recette step, staging only, scrubbed (L5, GHA-08)": (text) => {
+    const bad = [];
+    const j = jobs(text);
+    const recette = stepNamed(j.deploy ?? [], "Recette stage") ?? [];
+    const deploy = stepNamed(j.deploy ?? [], "Deploy stage") ?? [];
+    if (!recette.length) return ["no recette step"];
+    const ifLine = (st) => (st.find((l) => /^\s*if:/.test(l)) ?? "").trim();
+    if (ifLine(recette) !== "if: env.PHASE == 'recette' && env.PHARMAPP_DEPLOY_ENVIRONMENT == 'staging'") bad.push(`recette guard: ${ifLine(recette)}`);
+    if (ifLine(deploy) !== "if: env.PHASE != 'recette'") bad.push(`deploy guard: ${ifLine(deploy)}`);
+    const flat = recette.join("\n").replace(/\n\s+/g, " ");
+    if (!/run: >- env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL -u GITHUB_TOKEN npm run deploy -- "\$PHASE" --project="\$PROJECT" --stage=deploy/.test(flat)) {
+      bad.push("recette invocation not scrubbed");
+    }
+    const lines = text.split("\n");
+    const start = lines.indexOf(recette[0]);
+    lines.forEach((l, i) => {
+      if (meaningful(l) && /secrets\./.test(l) && !(i > start && i < start + recette.length)) bad.push(`secret outside the recette step: line ${i + 1}`);
+    });
+    return bad;
+  },
   "dispatch choices are exactly the profiles' projects and phases": (text) => {
     const bad = [];
     const projects = Object.values(PROFILES).map((p) => p.projectId).sort();
@@ -234,6 +254,16 @@ describe("L3 — the structure checks bite (planted variants of the real file)",
     ["build stage runs without identity, deploy stage scrubbed (GHA-03/04)", swap("        run: >-\n          env -u", "        run: |\n          env -u")],
     ["gate validates the SHA in its first step, then checks the floor by git (GHA-10, PROMO-07)",
       swap('if ! git merge-base --is-ancestor "$min" "$PHARMAPP_DEPLOY_SHA"; then', 'if ! git merge-base --is-ancestor "$min" "$PHARMAPP_DEPLOY_SHA" || true; then')],
+    ["recette secrets reach only the recette step, staging only, scrubbed (L5, GHA-08)",
+      swap("secrets.PHARMAPP_RECETTE_COURIER_PASSWORD }}\n        run: >-\n          env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL -u GITHUB_TOKEN",
+        "secrets.PHARMAPP_RECETTE_COURIER_PASSWORD }}\n        run: >-\n          env -u GITHUB_TOKEN")],
+    ["recette secrets reach only the recette step, staging only, scrubbed (L5, GHA-08)",
+      swap("        if: env.PHASE != 'recette'\n        env:\n",
+        "        if: env.PHASE != 'recette'\n        env:\n          PHARMAPP_RECETTE_SELLER_PASSWORD: ${{ secrets.PHARMAPP_RECETTE_SELLER_PASSWORD }}\n")],
+    ["recette secrets reach only the recette step, staging only, scrubbed (L5, GHA-08)",
+      swap("if: env.PHASE == 'recette' && env.PHARMAPP_DEPLOY_ENVIRONMENT == 'staging'", "if: env.PHASE == 'recette'")],
+    ["recette secrets reach only the recette step, staging only, scrubbed (L5, GHA-08)",
+      swap("        if: env.PHASE != 'recette'\n", "")],
     ["functions/lib never travels in the artefact (review L3, MAJEUR A)", swap("            .deploy/build/manifest.json\n", "            .deploy/build/manifest.json\n            functions/lib/\n")],
   ];
   for (const [label, text] of cases) {

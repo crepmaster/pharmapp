@@ -126,7 +126,8 @@ Settings → Environments :
    - `WIF_PROVIDER` = `projects/<N>/locations/global/workloadIdentityPools/github-deploy/providers/github` ;
    - `WIF_SERVICE_ACCOUNT` = `deployer-ci@mediexchange-staging.iam.gserviceaccount.com`.
 3. Settings → Variables → Repository : les 12 `PHARMAPP_{STAGING,PROD}_{APP,ADMIN}_{API_KEY,APP_ID,SENDER_ID}` (D12). Les valeurs prod peuvent attendre L4 prod, mais `deploy.yml` les transmet ; vides, un build prod refuserait, pas un build staging (à confirmer au premier run).
-4. P8 : `gh api repos/crepmaster/pharmapp/environments/staging` → sortie consignée, avec `can_admins_bypass` tel quel.
+4. Secrets de l'environnement `staging` pour la phase `recette` (L5), injectés dans le seul step de recette : `PHARMAPP_RECETTE_SELLER_EMAIL`, `PHARMAPP_RECETTE_SELLER_PASSWORD`, `PHARMAPP_RECETTE_BUYER_EMAIL`, `PHARMAPP_RECETTE_BUYER_PASSWORD`, `PHARMAPP_RECETTE_COURIER_EMAIL`, `PHARMAPP_RECETTE_COURIER_PASSWORD`. Ce sont les identifiants des trois comptes de démo de l'Ordre (UID `demo-ordre-2026-09-28-{seller,buyer,courier}`). Aucun fichier `accounts.json` n'existe plus sur le poste : vérifier dans la console Auth staging que ces trois comptes existent ; si un mot de passe est perdu, le réinitialiser depuis la console. La recette ne lit pas Auth par l'Admin SDK : aucun rôle `firebaseauth.*` n'est nécessaire.
+5. P8 : `gh api repos/crepmaster/pharmapp/environments/staging` → sortie consignée, avec `can_admins_bypass` tel quel.
 
 ## D. Décisions d'André (04/12/2026)
 
@@ -162,6 +163,23 @@ Options présentées :
 6. Artifact Registry : lecture refusée → avertissement ; accordée sans politique de nettoyage → **échec** en `--non-interactive` après le déploiement des fonctions (`lib/deploy/functions/prompts.js:182-190`, vérifié à la lecture).
 7. Création ≠ mise à jour : une nouvelle fonction exige `run.services.setIamPolicy` (invocateur) et, pour `onRequest`, `cloudfunctions.functions.setIamPolicy`. La répétition staging n'exercera probablement que la mise à jour ; le premier `expand` prod **créera** les 6 callables F-LICENSE (risque A2 du contrat).
 8. Phase `contract` : lit `exchange_proposals`, `deliveries`, `ledger` et écrit `deployment_proofs` → `datastore.user`.
-9. La phase `recette` (L5, non écrite) demandera en plus `roles/firebaseauth.viewer` (à vérifier) ou admin si elle crée des utilisateurs.
+9. La phase `recette` (L5) se connecte avec les identifiants des comptes de recette (REST `signInWithPassword`) et ne lit pas Auth par l'Admin SDK : aucun rôle `firebaseauth.*`. Ses écritures Admin (réensemencement, reçu) relèvent de `datastore.user`.
 
 Incertitudes non levées : le nom de la permission de `generateServiceIdentity` ; si l'API GCF v2 exige de l'appelant des permissions `eventarc.*` pour les déclencheurs Firestore ; la présence de `datastore.databases.getMetadata` dans les rôles retenus ; si `secretAccess` est bien sans effet en régime établi.
+
+## E. Phase `recette` : premier passage et refus
+
+**Premier passage (P2 recette).** Il doit exercer au moins une fois la transaction de réensemencement réelle, seule partie de L5 qu'aucun test local ne charge. Pour cela, abaisser à la main le solde `available` du portefeuille acheteur de recette sous 120 000 avant de lancer, puis constater dans la sortie `accounts: 1 fixture writes` et la valeur remise à 120 000.
+
+**Refus qui demandent un geste manuel** (la recette ne modifie rien hors fixtures et ne défait rien) :
+
+| Code | Cause probable | Geste |
+|---|---|---|
+| `RECETTE_FOREIGN_INFLIGHT` | Proposition ou livraison ouverte avec un compte hors recette (souvent : proposition laissée sur le lot vendeur publié) | La rejeter ou l'annuler à la main dans l'app, avec le compte concerné |
+| `RECETTE_FEE_CHANGED` | Frais de ville staging modifiés | Relire le nouveau frais, mettre à jour `courierFees` dans `deployProfiles.mjs` par un changement relu ; une transaction acceptée à l'ancien frais reste en attente jusque-là |
+| `RECETTE_FUNDS_HELD` / `RECETTE_STOCK_RESERVED` | Fonds bloqués ou déduits, stock réservé, sans transaction de recette en cours | Retrouver le flux d'origine (ledger, propositions) ; ne pas remettre à zéro à la main sans comprendre |
+| `RECETTE_FIXTURE_MISSING` / `RECETTE_FIXTURE_INVALID` | Comptes ou lots de démo absents, créés en mode `existing`, profil coursier sans `role: "courier"`, date d'expiration illisible | Recréer les fixtures avec `prepareDemoStaging.mjs` en mode `create` |
+| `RECETTE_FIXTURE_EXPIRED` | Lot de recette qui expire dans les 30 jours | Repousser la date du lot de démo (geste relu) |
+| `RECETTE_REPAIR_NOT_SETTLED` | Une transaction réparée a fini annulée ou terminée au lieu d'être réglée | Inspecter la livraison et le ledger avant toute nouvelle recette |
+| `RECETTE_CALL_FAILED` | Callable refusé ; le message porte sa raison (par exemple acheteur sans fonds pour sa part de frais, licence) | Selon le message |
+
