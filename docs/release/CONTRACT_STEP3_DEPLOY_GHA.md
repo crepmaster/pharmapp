@@ -250,9 +250,9 @@ Toute autre mutation prod (versionnement du bucket des sources, journaux Data Ac
 1. L0 par André (compte `paulerenee`, jeton, révocations ; `CODEOWNERS` et protection de `main` après la PR qui ajoute `CODEOWNERS`), P0a.
 2. L1, L2, L6, L7, L8, L8b, L9 + P1 (sans les cas d'API GitHub), P9, P10, P12 (code local, aucune ressource distante), revue d'architecte du lot.
 3. L4 staging (André, Cloud Shell/Console), environnements GitHub, P8.
-4. L3 : `deploy.yml` est **poussé par André** (ni `paulerenee` ni le poste n'ont la portée `workflow`). Puis L5, P2, P3, P5, P6 (côté staging), P13 ; capture des fixtures d'API et fin de P1.
+4. L3 : `deploy.yml` est **poussé par André** (ni `paulerenee` ni le poste n'ont la portée `workflow`). *Amendement du 06/12/2026, accord d'André :* la condition B1 n'acceptant que `deploy.yml@refs/heads/main`, le lot (contrat + L1-L9) est **fusionné dans `main` avant P2**, puis `MIN_DEPLOYER_SHA` est posé sur `main` ; la prod reste fermée (`PROMOTION_CHECK_NOT_IMPLEMENTED`, aucun accès WIF prod). L'étape 6 devient une seconde PR. Puis L5, P2, P3, P5, P6 (côté staging), P13 ; capture des fixtures d'API et fin de P1.
 5. L4 prod (§3.3 seulement), P4, P6 (côté prod), P7, P0b.
-6. Revue d'architecte finale ; mise à jour ADR-002, `STAGING_WORKFLOW.md`, CLAUDE.md, `AGENTS.md` ; PR vers `main`.
+6. Revue d'architecte finale ; mise à jour ADR-002, `STAGING_WORKFLOW.md`, CLAUDE.md, `AGENTS.md` ; seconde PR vers `main` (la première a porté le lot avant P2, voir point 4).
 
 ## Annexe A — Traitement des revues
 
