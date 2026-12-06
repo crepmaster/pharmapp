@@ -2,7 +2,7 @@
 
 > Contrat : [CONTRACT_STEP3_DEPLOY_GHA.md](CONTRACT_STEP3_DEPLOY_GHA.md) §3.1 L4, §4.1, GHA-06, P7, P8.
 > Exécutant : **André**, depuis Cloud Shell (`mediexchange-staging`) et l'interface GitHub. Aucun agent n'exécute ces commandes ; aucun ADC local.
-> Rédigé le 04/12/2026. **Brouillon : aucune commande n'a été exécutée.** Les noms de rôles et de permissions marqués « à vérifier » doivent être confirmés par la partie A avant la partie B.
+> Rédigé le 04/12/2026. **Exécuté par André le 06/12/2026 sur `mediexchange-staging`** : relevé et écarts en §F. Le premier passage du workflow (P2) reste à faire.
 
 Rôles déduits du source de firebase-tools 15.24.0 (REQ-3-IAM-02). Les constats qui vont avec sont en fin de document. La répétition staging (P2) confirme ces rôles ; tout refus observé est consigné ici avant d'ajouter quoi que ce soit.
 
@@ -183,3 +183,41 @@ Incertitudes non levées : le nom de la permission de `generateServiceIdentity` 
 | `RECETTE_REPAIR_NOT_SETTLED` | Une transaction réparée a fini annulée ou terminée au lieu d'être réglée | Inspecter la livraison et le ledger avant toute nouvelle recette |
 | `RECETTE_CALL_FAILED` | Callable refusé ; le message porte sa raison (par exemple acheteur sans fonds pour sa part de frais, licence) | Selon le message |
 
+
+## F. Exécution du 06/12/2026 (André, Cloud Shell + interface GitHub)
+
+Compte gcloud : `ebongueandre@gmail.com` (connexion `gcloud auth login` dans Cloud Shell). Projet `mediexchange-staging`, numéro `761704056322`.
+
+**Partie A (lecture).**
+
+- A1 : le compte `mediexchange-staging@appspot.gserviceaccount.com` existe → décision 2 appliquée.
+- A2 : le compte d'exécution `761704056322-compute@` porte `roles/editor` (défaut Google), `cloudbuild.builds.builder`, `eventarc.eventReceiver`, `run.invoker`. Non modifié ; constat à traiter avant la prod.
+- A3 : bucket `gcf-v2-sources-761704056322-europe-west1`, versionnage actif.
+- A4 : la politique de nettoyage `firebase-functions-cleanup` (7 jours) existe déjà sur `gcf-artifacts` → la commande `setpolicy` de la décision 3 n'a **pas** été lancée.
+- A5 : les six secrets attendus, ni plus ni moins.
+- A6 : `run.services.getIamPolicy` dans `cloudfunctions.developer` (pas `setIamPolicy`) ; `firebase.clients.get` dans `firebasehosting.admin` ; `rulesets.test` dans `firebaserules.admin` ; `datastore.databases.getMetadata` dans `datastore.indexAdmin` et `datastore.user`. **Aucun rôle ne contient de permission `generateServiceIdentity`.**
+- A7 : ni pool, ni compte `deployer-ci`, ni rôle `deployerCiExtra` avant exécution.
+- A8 (ajoutée) : `list-testable-permissions` filtré sur `generateServiceIdentity` → **vide**. Le nom de la permission reste inconnu (constat 5) : à lire dans l'erreur du premier passage s'il échoue sur ce point.
+
+**Partie B (mutations), exécutée telle qu'écrite**, plus la liaison `serviceAccountUser` sur `@appspot` (décision 2) et `--format=none` sur les liaisons (affichage seulement). Vérifié ensuite :
+
+- rôles projet du compte : les 7 rôles prédéfinis de B3 + `projects/mediexchange-staging/roles/deployerCiExtra` (5 permissions : `firebase.clients.get`, `firebase.projects.get`, `resourcemanager.projects.get`, `run.services.getIamPolicy`, `run.services.setIamPolicy`) ;
+- `workloadIdentityUser` accordé au seul `principalSet://…/github-deploy/attribute.environment/staging` ;
+- fournisseur `github` ACTIVE, condition identique à B1 ;
+- bucket des sources : deux liaisons au compte (lecture objets, lecteur historique du bucket) ;
+- P7 : `keys list --managed-by=user` → `Listed 0 items`.
+
+**Partie C (GitHub)**, relue par l'API le 06/12 :
+
+- environnement `staging` : `required_reviewers` = crepmaster, `prevent_self_review: false` ; `deployment_branch_policy` = règles personnalisées, une seule : branche `main` ; **P8 : `can_admins_bypass: true`** (valeur par défaut, laissée telle quelle) ;
+- variables d'environnement `WIF_PROVIDER` et `WIF_SERVICE_ACCOUNT` conformes à C.2 ;
+- six secrets `PHARMAPP_RECETTE_*` présents (valeurs non lisibles) ;
+- six variables de dépôt `PHARMAPP_STAGING_*` présentes, formes contrôlées (clé `AIza…`, `appId` `1:761704056322:web:…`, `senderId` = numéro du projet). Les `PHARMAPP_PROD_*` attendent le L4 prod.
+
+**Écarts et faits à retenir.**
+
+1. Le projet staging n'a **qu'une application web** (`staging-recette`) : l'app et l'admin reçoivent la même configuration, comme au déploiement de septembre. Une application admin séparée est une décision pour la prod.
+2. Les mots de passe des trois comptes de recette ont été **reposés** par l'API Identity Toolkit (`accounts:update`, jeton d'André), aucun n'étant connu. Les adresses sont en `@example.com` : la réinitialisation par e-mail de la console ne fonctionne pas pour ces comptes. Un mot de passe intermédiaire du vendeur est apparu dans une capture et a été remplacé aussitôt ; seul le dernier est dans le secret.
+3. Une première saisie de `PHARMAPP_STAGING_ADMIN_SENDER_ID` avait perdu son premier chiffre ; corrigée et relue.
+
+**Reste avant P2** : fusion dans `main` de la branche portant `deploy.yml` (la condition B1 n'accepte que `deploy.yml@refs/heads/main`), puis `MIN_DEPLOYER_SHA` posé sur `main` (le job `gate` refuse tant qu'il vaut `null`), puis le premier passage selon §E.
