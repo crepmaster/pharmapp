@@ -9,6 +9,25 @@
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+
+/**
+ * POSIX basic regex → JS regex source. In a BRE, `\( \) \{ \}` group and
+ * count while bare `( ) { } + ? |` are literal: the reverse of JS.
+ */
+function breToJs(bre) {
+  let out = "";
+  for (let i = 0; i < bre.length; i++) {
+    const c = bre[i];
+    if (c === "\\" && i + 1 < bre.length) {
+      const n = bre[++i];
+      out += "(){}".includes(n) ? n : `\\${n}`;
+    } else {
+      out += "(){}+?|".includes(c) ? `\\${c}` : c;
+    }
+  }
+  return out;
+}
 
 import {
   PROFILES, profileForProject, knownProjectIds, ALL_PHASES, DEPLOY_WORKFLOW_REF,
@@ -91,18 +110,43 @@ describe("profile invariants (L1)", () => {
     assert.equal(DEPLOY_WORKFLOW_REF, "crepmaster/pharmapp/.github/workflows/deploy.yml@refs/heads/main");
   });
 
-  // REQ-3-PROMO-07: the gate job reads the floor with
-  //   sed -n 's/^export const MIN_DEPLOYER_SHA = "\([0-9a-f]\{40\}\)";$/\1/p'
-  // so the source line must keep exactly that shape, or the gate sees an
-  // empty floor and refuses every deployment.
-  test("MIN_DEPLOYER_SHA is set to a full SHA in the exact line shape the gate's sed reads", () => {
+  // REQ-3-PROMO-07: the gate job reads the floor with the `sed -n` of its
+  // "Deployer floor" step. The pattern is taken from deploy.yml itself, so a
+  // change to the sed or to the source line that empties the floor (and
+  // makes the gate refuse every deployment) fails here.
+  test("the gate's own sed, applied to this file, yields MIN_DEPLOYER_SHA", () => {
     assert.match(MIN_DEPLOYER_SHA, /^[0-9a-f]{40}$/);
+    const wf = readFileSync(new URL("../.github/workflows/deploy.yml", import.meta.url), "utf8");
+    const seds = [...wf.matchAll(/min=\$\(sed -n '([^']*)' scripts\/deployProfiles\.mjs\)/g)];
+    assert.equal(seds.length, 1, "exactly one floor sed reading scripts/deployProfiles.mjs");
+    const m = /^s\/(.*)\/\\1\/p$/.exec(seds[0][1]);
+    assert.ok(m, `floor sed is not of the form s/<re>/\\1/p: ${seds[0][1]}`);
+    const re = new RegExp(breToJs(m[1]));
     const src = readFileSync(new URL("./deployProfiles.mjs", import.meta.url), "utf8");
-    const hits = src.split(/\r?\n/)
-      .map((l) => /^export const MIN_DEPLOYER_SHA = "([0-9a-f]{40})";$/.exec(l))
-      .filter(Boolean);
-    assert.equal(hits.length, 1);
+    // The repo stores LF (.gitattributes eol=lf); a Windows work tree has CRLF.
+    const hits = src.split(/\r?\n/).map((l) => re.exec(l)).filter(Boolean);
+    assert.equal(hits.length, 1, "exactly one line matched by the floor sed");
     assert.equal(hits[0][1], MIN_DEPLOYER_SHA);
+  });
+
+  test("breToJs translates the POSIX basic-regex forms the floor sed may use", () => {
+    assert.equal(breToJs(String.raw`^a\(b\)c\{2\}$`), "^a(b)c{2}$");
+    assert.equal(breToJs("a(b){c}+?|"), String.raw`a\(b\)\{c\}\+\?\|`);
+    assert.ok(!new RegExp(breToJs(String.raw`x\([0-9a-f]\{40\}\)`)).test("x" + "A".repeat(40)));
+  });
+
+  // MIN_DEPLOYER_SHA must name a commit on main's first-parent line, or the
+  // gate refuses everything with a misleading "predates the floor". Needs the
+  // full history: skipped on a shallow checkout or without git.
+  test("MIN_DEPLOYER_SHA is a first-parent commit of HEAD (full history only)", (t) => {
+    const git = (...a) => execFileSync("git", a, { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+    try {
+      if (git("rev-parse", "--is-shallow-repository") !== "false") return t.skip("shallow checkout");
+    } catch {
+      return t.skip("git unavailable");
+    }
+    git("cat-file", "-e", `${MIN_DEPLOYER_SHA}^{commit}`);
+    assert.ok(git("rev-list", "--first-parent", "HEAD").split("\n").includes(MIN_DEPLOYER_SHA));
   });
 
   test("checkProject refuses an unknown project and returns the profile otherwise", () => {
