@@ -8,6 +8,7 @@
  */
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 
 import {
   PROFILES, profileForProject, knownProjectIds, ALL_PHASES, DEPLOY_WORKFLOW_REF,
@@ -85,10 +86,23 @@ describe("profile invariants (L1)", () => {
     }
   });
 
-  test("phases are a subset of ALL_PHASES; the workflow ref is pinned to main; MIN_DEPLOYER_SHA unset", () => {
+  test("phases are a subset of ALL_PHASES; the workflow ref is pinned to main", () => {
     for (const p of [staging, prod]) for (const ph of p.phases) assert.ok(ALL_PHASES.includes(ph));
     assert.equal(DEPLOY_WORKFLOW_REF, "crepmaster/pharmapp/.github/workflows/deploy.yml@refs/heads/main");
-    assert.equal(MIN_DEPLOYER_SHA, null);
+  });
+
+  // REQ-3-PROMO-07: the gate job reads the floor with
+  //   sed -n 's/^export const MIN_DEPLOYER_SHA = "\([0-9a-f]\{40\}\)";$/\1/p'
+  // so the source line must keep exactly that shape, or the gate sees an
+  // empty floor and refuses every deployment.
+  test("MIN_DEPLOYER_SHA is set to a full SHA in the exact line shape the gate's sed reads", () => {
+    assert.match(MIN_DEPLOYER_SHA, /^[0-9a-f]{40}$/);
+    const src = readFileSync(new URL("./deployProfiles.mjs", import.meta.url), "utf8");
+    const hits = src.split(/\r?\n/)
+      .map((l) => /^export const MIN_DEPLOYER_SHA = "([0-9a-f]{40})";$/.exec(l))
+      .filter(Boolean);
+    assert.equal(hits.length, 1);
+    assert.equal(hits[0][1], MIN_DEPLOYER_SHA);
   });
 
   test("checkProject refuses an unknown project and returns the profile otherwise", () => {
