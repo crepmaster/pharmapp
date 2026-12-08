@@ -8,7 +8,7 @@
  *   - reversed:  held -> available (manual reversal)    [ledger: withdrawal_reversed, reason=reversed]
  *
  * Guards:
- *   - Sandbox-only (FUNCTIONS_EMULATOR=true or SANDBOX_ENABLED=true).
+ *   - Sandbox-only: lib/sandboxGate isSandboxEnabled() (SANDBOX_ENABLED=true AND allowed project).
  *   - Caller email must match SANDBOX_ACCOUNT_PATTERNS (mirrors the
  *     discipline applied to sandboxCredit/sandboxDebit — same test-account
  *     policy, NOT a shared import).
@@ -26,6 +26,7 @@ import { onCall, HttpsError } from "firebase-functions/v2/https";
 import { getFirestore, FieldValue } from "firebase-admin/firestore";
 import { getAuth } from "firebase-admin/auth";
 import * as logger from "firebase-functions/logger";
+import { isSandboxEnabled } from "./lib/sandboxGate.js";
 
 const db = getFirestore();
 
@@ -34,10 +35,7 @@ const db = getFirestore();
 const SANDBOX_ACCOUNT_PATTERNS = [/^[\w.+-]+@promoshake\.net$/i];
 
 function isSandboxAllowed(): boolean {
-  return (
-    process.env.FUNCTIONS_EMULATOR === "true" ||
-    process.env.SANDBOX_ENABLED === "true"
-  );
+  return isSandboxEnabled();
 }
 
 type TargetStatus = "completed" | "failed" | "reversed";

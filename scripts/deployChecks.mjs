@@ -1,5 +1,16 @@
+import {
+  ALL_PHASES,
+  DEPLOY_WORKFLOW_REF,
+  FORBIDDEN_FUNCTIONS_ENV_KEYS,
+  FORBIDDEN_WEB_DEFINES,
+  WEB_INIT_DEFINES,
+  knownProjectIds,
+  PROFILES,
+  profileForProject,
+} from "./deployProfiles.mjs";
+
 /**
- * deployChecks — pure decision layer for `deploy-staging.mjs`.
+ * deployChecks — pure decision layer for `deploy.mjs`.
  *
  * Every function takes already-collected inputs and returns a verdict. None
  * of them runs a command, reads the network or touches Firebase, so the
@@ -11,11 +22,8 @@
  * quietly stop refusing.
  */
 
-/** The only project this tooling may target. */
-export const ALLOWED_PROJECT = "mediexchange-staging";
-
-/** Phases, in the order they may legitimately run. */
-export const PHASES = ["preflight", "expand", "contract", "verify"];
+/** Every phase name known to any profile (profiles narrow it further). */
+export const PHASES = ALL_PHASES;
 
 /**
  * The exact `functions.predeploy` this repository requires, in order.
@@ -69,28 +77,392 @@ const accept = (detail = {}) => ({ ok: true, ...detail });
 
 // ---------------------------------------------------------------------------
 
-export function checkPhase(phase) {
+export function checkPhase(phase, profile) {
+  const allowed = profile?.phases ?? PHASES;
   if (!phase) {
-    return refuse("PHASE_MISSING", `A phase is required. One of: ${PHASES.join(", ")}.`);
+    return refuse("PHASE_MISSING", `A phase is required. One of: ${allowed.join(", ")}.`);
   }
-  if (!PHASES.includes(phase)) {
-    return refuse("PHASE_UNKNOWN", `Unknown phase '${phase}'. One of: ${PHASES.join(", ")}.`);
+  if (!allowed.includes(phase)) {
+    return refuse("PHASE_UNKNOWN", `Unknown phase '${phase}'${profile ? ` for profile '${profile.name}'` : ""}. One of: ${allowed.join(", ")}.`);
   }
   return accept({ phase });
 }
 
+/** Resolves the versioned profile of an exact project id (L1). */
 export function checkProject(project) {
   if (!project) {
     return refuse("PROJECT_MISSING", "--project is required; this script never guesses a target.");
   }
-  if (project !== ALLOWED_PROJECT) {
+  const profile = profileForProject(project);
+  if (!profile) {
     return refuse(
-      "PROJECT_FORBIDDEN",
-      `Refusing to target '${project}'. This entry point only deploys ` +
-        `'${ALLOWED_PROJECT}'. Production has its own reviewed path.`
+      "PROFILE_UNKNOWN",
+      `Refusing to target '${project}': no deployment profile. Known projects: ` +
+        `${knownProjectIds().join(", ")}.`
     );
   }
-  return accept({ project });
+  return accept({ project, profile });
+}
+
+/**
+ * REQ-3-RUN-01 — outside `preflight`, only the reviewed workflow on `main`,
+ * inside the GitHub environment matching the profile, may run a phase. A
+ * guard against mistakes (a local `expand`, a dispatch with the wrong
+ * environment), NOT a security boundary: anyone can set these variables.
+ * The boundary is WIF + D6.
+ *
+ * `PHARMAPP_DEPLOY_ENVIRONMENT` is set by the workflow from the same
+ * expression as the job's `environment:` (GitHub exposes no variable for it).
+ */
+export function checkRunContext({ phase, profile, env, stage = null }) {
+  // A preflight's deploy stage reads the project with an identity
+  // (REQ-3-PHASE-02): it gets the same guard as the mutating phases.
+  if (phase === "preflight" && stage !== "deploy") return accept({ ci: env?.GITHUB_ACTIONS === "true" });
+  if (env?.GITHUB_ACTIONS !== "true") {
+    return refuse("NOT_IN_CI", `Phase '${phase}' runs only in GitHub Actions (deploy.yml). Locally, only 'preflight' is allowed.`);
+  }
+  if (env?.GITHUB_WORKFLOW_REF !== DEPLOY_WORKFLOW_REF) {
+    return refuse("WRONG_WORKFLOW", `Phase '${phase}' runs only from ${DEPLOY_WORKFLOW_REF}; got '${env?.GITHUB_WORKFLOW_REF ?? "<unset>"}'.`);
+  }
+  if (env?.PHARMAPP_DEPLOY_ENVIRONMENT !== profile.githubEnvironment) {
+    return refuse(
+      "WRONG_ENVIRONMENT",
+      `Profile '${profile.name}' requires GitHub environment '${profile.githubEnvironment}'; ` +
+        `the workflow declared '${env?.PHARMAPP_DEPLOY_ENVIRONMENT ?? "<unset>"}'.`
+    );
+  }
+  return accept({ ci: true });
+}
+
+/** D5: remote phases of a profile stay closed until a reviewed change opens them. */
+export function checkRemotePhaseEnabled({ phase, profile }) {
+  if (phase === "preflight" || profile.remotePhasesEnabled === true) return accept();
+  return refuse(
+    "PHASE_NOT_ENABLED_FOR_PROFILE",
+    `Phase '${phase}' is not enabled for profile '${profile.name}' (step-3 contract D5: no ` +
+      `application mutation of production before step 4).`
+  );
+}
+
+/**
+ * REQ-3-PROMO-02/04 and REQ-3-PROD-03 are not implemented yet (no promotion
+ * check against the staging runs, no rollback upload before the first
+ * mutation). Until they are, an expand of a profile that requires promotion
+ * is refused HERE, independently of `remotePhasesEnabled`: flipping that flag
+ * alone must not open an unchecked production expand (architect review L3,
+ * MINEUR F). Remove this refusal in the change that implements them.
+ */
+export function checkPromotionImplemented({ phase, profile }) {
+  if (phase === "expand" && profile.promotionRequired === true) {
+    return refuse(
+      "PROMOTION_CHECK_NOT_IMPLEMENTED",
+      `Expand of profile '${profile.name}' needs the promotion checks (REQ-3-PROMO-02/04) and the ` +
+        `pre-mutation rollback upload (REQ-3-PROD-03), which are not implemented.`
+    );
+  }
+  return accept();
+}
+
+/**
+ * REQ-3-GHA-03/04 — a CI run is split in two stages, each its own job:
+ *   build   no identity: installs with scripts, tests, builds, hashes, and
+ *           writes the build manifest the deploy stage will hold it to;
+ *   deploy  the only stage with an identity: installs with --ignore-scripts,
+ *           checks the artefact against the manifest, talks to the project.
+ * Locally, only `preflight` runs (REQ-3-RUN-01) and it runs as one piece
+ * with no identity and no remote access: `stage` stays null.
+ */
+export const STAGES = Object.freeze(["build", "deploy"]);
+
+export function checkStage({ stage, ci }) {
+  if (stage === undefined || stage === null) {
+    if (ci) return refuse("STAGE_REQUIRED", "In GitHub Actions, give --stage=build or --stage=deploy (one job each).");
+    return accept({ stage: null });
+  }
+  if (!STAGES.includes(stage)) {
+    return refuse("STAGE_UNKNOWN", `Unknown stage '${stage}'. Known stages: ${STAGES.join(", ")}.`);
+  }
+  if (stage === "deploy" && !ci) {
+    return refuse("DEPLOY_STAGE_NOT_IN_CI", "The deploy stage carries an identity; it runs only in deploy.yml.");
+  }
+  return accept({ stage });
+}
+
+/** Variables that carry, or can mint, an identity in a GitHub job. */
+export const OIDC_REQUEST_VARS = Object.freeze(["ACTIONS_ID_TOKEN_REQUEST_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_URL"]);
+
+/**
+ * The build stage must have no identity at all; the deploy stage must have
+ * been started with the OIDC request variables and GITHUB_TOKEN removed
+ * (`env -u …` in deploy.yml), so neither this process nor anything it loads
+ * in-process reads them from the environment.
+ *
+ * Honest limit (REQ-3-GHA-05): google-github-actions/auth writes the OIDC
+ * request token and URL IN CLEAR into the credentials file named by
+ * GOOGLE_APPLICATION_CREDENTIALS (src/client/workload_identity_federation.ts
+ * at the pinned SHA). Whatever can read that file can mint tokens until the
+ * job ends. Removing the variables narrows the exposure; it does not close it.
+ */
+export function checkStageIdentity({ stage, env }) {
+  if (stage === "build") {
+    const present = [...OIDC_REQUEST_VARS, "GOOGLE_APPLICATION_CREDENTIALS"].filter((k) => env?.[k] !== undefined);
+    if (present.length) {
+      return refuse("BUILD_HAS_IDENTITY", `The build stage must run without identity; found ${present.join(", ")}.`);
+    }
+  }
+  if (stage === "deploy") {
+    const present = [...OIDC_REQUEST_VARS, "GITHUB_TOKEN"].filter((k) => env?.[k] !== undefined);
+    if (present.length) {
+      return refuse("DEPLOY_ENV_NOT_SCRUBBED", `Start the deploy stage without ${present.join(", ")} (env -u in deploy.yml).`);
+    }
+  }
+  return accept();
+}
+
+/** Version of the build manifest layout; bumped on any shape change. */
+export const BUILD_MANIFEST_SCHEMA = 1;
+
+/**
+ * Canonical fingerprint of a site's dart-defines: sorted `KEY=value` lines.
+ * The manifest stores this, not the values: the deploy stage recomputes it
+ * from the same repository variables and compares.
+ */
+export function webDefinesFingerprint(defines, hashHex) {
+  const canonical = Object.keys(defines).sort().map((k) => `${k}=${defines[k]}`).join("\n");
+  return `sha256:${hashHex(canonical)}`;
+}
+
+/**
+ * REQ-3-GHA-04 — the deploy stage accepts the build job's output only if the
+ * manifest names this very run: same project, profile, phase and SHA, and,
+ * for expand, the same web defines for every site of the profile.
+ */
+export function checkBuildManifest({ manifest, profile, phase, sha, webFingerprints = null }) {
+  if (!manifest || typeof manifest !== "object") {
+    return refuse("BUILD_MANIFEST_MISSING", "No build manifest: the deploy stage runs only on the build job's artefact.");
+  }
+  const mismatches = [];
+  if (manifest.schema !== BUILD_MANIFEST_SCHEMA) mismatches.push(`schema ${manifest.schema}`);
+  if (manifest.project !== profile.projectId) mismatches.push(`project ${manifest.project}`);
+  if (manifest.profile !== profile.name) mismatches.push(`profile ${manifest.profile}`);
+  if (manifest.phase !== phase) mismatches.push(`phase ${manifest.phase}`);
+  if (manifest.sha !== sha) mismatches.push(`sha ${String(manifest.sha).slice(0, 8)}`);
+  if (!/^sha256:[0-9a-f]{64}$/.test(String(manifest.functions?.hash ?? ""))) mismatches.push("functions hash");
+  if (webFingerprints) {
+    for (const site of profile.hosting) {
+      const entry = manifest.hosting?.[site.name];
+      if (!entry) { mismatches.push(`hosting ${site.name} absent`); continue; }
+      if (entry.definesFingerprint !== webFingerprints[site.name]) mismatches.push(`hosting ${site.name} defines`);
+      if (!/^sha256:[0-9a-f]{64}$/.test(String(entry.artifactHash ?? ""))) mismatches.push(`hosting ${site.name} hash`);
+      if (!/^[0-9a-f]{64}$/.test(String(entry.indexHash ?? ""))) mismatches.push(`hosting ${site.name} index`);
+    }
+  }
+  if (mismatches.length) {
+    return refuse("BUILD_MANIFEST_MISMATCH", `The build manifest does not describe this run: ${mismatches.join(", ")}.`);
+  }
+  return accept({ manifest });
+}
+
+/**
+ * Parses a dotenv file as firebase-tools does for our purposes: KEY=VALUE
+ * lines, comments and blank lines. Anything else is refused rather than
+ * guessed (multi-line values, `export` prefixes).
+ */
+export function parseEnvFile(text, label) {
+  const entries = {};
+  const lines = String(text).split(/\r?\n/);
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i].trim();
+    if (line === "" || line.startsWith("#")) continue;
+    const m = line.match(/^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/);
+    if (!m) return refuse("ENV_UNPARSABLE", `${label}:${i + 1} is not a KEY=VALUE line.`);
+    let value = m[2];
+    const quoted = value.match(/^(["'])(.*)\1$/);
+    if (quoted) value = quoted[2];
+    else value = value.replace(/\s+#.*$/, "").trim();
+    if (Object.hasOwn(entries, m[1])) return refuse("ENV_DUPLICATE_KEY", `${label} defines ${m[1]} twice.`);
+    entries[m[1]] = value;
+  }
+  return accept({ entries });
+}
+
+/**
+ * REQ-3-PROD-01 / L6 — the union of the env files firebase-tools loads for
+ * the profile's project is validated against the profile's allowlist:
+ * FUNCTIONS_EMULATOR forbidden everywhere, no unknown key, every allowlisted
+ * key present with its exact value in the project-specific file, and the
+ * generic `.env` carrying none of them (ambiguity between projects).
+ *
+ * `files` maps a file name (as in `profile.functionsEnvFiles`) to its text,
+ * or null when absent.
+ */
+export function checkFunctionsEnv({ files, profile }) {
+  const allowed = profile.functionsEnv;
+  const union = {};
+  // firebase-tools refuses to deploy when both the project-id file and the
+  // alias file exist ("Can't have both dotenv files with projectId and
+  // projectAlias", lib/functions/env.js) — and it does so during
+  // `deploy --only functions`, AFTER the indexes were mutated. Refuse here,
+  // before any mutation (architect review, MINEUR 2).
+  const [, projectFile, aliasFile] = profile.functionsEnvFiles;
+  const present = (name) => files?.[name] !== null && files?.[name] !== undefined;
+  if (present(projectFile) && present(aliasFile)) {
+    return refuse(
+      "ENV_AMBIGUOUS_PROJECT_FILES",
+      `functions/${projectFile} and functions/${aliasFile} both exist; firebase-tools refuses that. Keep only ${projectFile}.`
+    );
+  }
+  for (const name of profile.functionsEnvFiles) {
+    const text = files?.[name];
+    if (text === null || text === undefined) continue;
+    const parsed = parseEnvFile(text, `functions/${name}`);
+    if (!parsed.ok) return parsed;
+    for (const [key, value] of Object.entries(parsed.entries)) {
+      if (FORBIDDEN_FUNCTIONS_ENV_KEYS.includes(key)) {
+        return refuse("ENV_FORBIDDEN_KEY", `functions/${name} sets ${key}, which is forbidden in every deployed environment.`);
+      }
+      if (!Object.hasOwn(allowed, key)) {
+        return refuse("ENV_KEY_NOT_ALLOWED", `functions/${name} sets ${key}, absent from the '${profile.name}' allowlist.`);
+      }
+      if (name === ".env") {
+        return refuse("ENV_GENERIC_FILE_KEY", `functions/.env sets ${key} without a project suffix; keep project values in the project file.`);
+      }
+      if (value !== allowed[key]) {
+        return refuse("ENV_VALUE_MISMATCH", `functions/${name} sets ${key} to a value the '${profile.name}' profile does not allow.`);
+      }
+      union[key] = value;
+    }
+  }
+  for (const key of Object.keys(allowed)) {
+    if (!Object.hasOwn(union, key)) {
+      return refuse("ENV_REQUIRED_MISSING", `Profile '${profile.name}' requires ${key}=${allowed[key]} in functions/${projectFile} (or ${aliasFile}).`);
+    }
+  }
+  return accept({ env: union });
+}
+
+/** True iff `text` mentions `projectId` as a whole identifier, not as a prefix. */
+function mentionsProject(text, projectId) {
+  const escaped = projectId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(^|[^A-Za-z0-9-])${escaped}([^A-Za-z0-9-]|$)`).test(String(text));
+}
+
+/**
+ * REQ-3-PROD-02 (applied to every profile) — the dart-defines of a web build,
+ * checked BEFORE any mutation: the init project id is positively the
+ * profile's, every init define is present, behaviour defines equal the
+ * profile's exactly (SANDBOX_UX absent in prod), the emulator and legacy
+ * staging defines are absent, and no other profile's project id appears.
+ */
+export function checkWebDefines({ defines, profile }) {
+  for (const name of FORBIDDEN_WEB_DEFINES) {
+    if (Object.hasOwn(defines, name)) {
+      return refuse("WEB_DEFINE_FORBIDDEN", `Web build define ${name} is forbidden in a deployed build.`);
+    }
+  }
+  for (const name of WEB_INIT_DEFINES) {
+    if (typeof defines[name] !== "string" || defines[name].trim() === "") {
+      return refuse("WEB_DEFINE_MISSING", `Web build define ${name} is required and has no default.`);
+    }
+  }
+  if (defines.PHARMAPP_FIREBASE_PROJECT_ID !== profile.projectId) {
+    return refuse("WEB_PROJECT_MISMATCH", `PHARMAPP_FIREBASE_PROJECT_ID must be '${profile.projectId}' for profile '${profile.name}'.`);
+  }
+  const allowedNames = new Set([...WEB_INIT_DEFINES, ...Object.keys(profile.webBehaviourDefines)]);
+  for (const name of Object.keys(defines)) {
+    if (!allowedNames.has(name)) {
+      return refuse("WEB_DEFINE_NOT_ALLOWED", `Web build define ${name} is not allowed for profile '${profile.name}'.`);
+    }
+  }
+  for (const [name, value] of Object.entries(profile.webBehaviourDefines)) {
+    if (defines[name] !== value) {
+      return refuse("WEB_DEFINE_MISMATCH", `Profile '${profile.name}' requires ${name}=${value}.`);
+    }
+  }
+  // Foreign identifiers: the other profiles' project ids AND Hosting site ids
+  // (e.g. `app-mediexchange`, `mediexchange-76872`), which the project-id
+  // token alone does not catch (architect review, MINEUR 4).
+  const others = Object.values(PROFILES)
+    .filter((p) => p.projectId !== profile.projectId)
+    .flatMap((p) => [p.projectId, ...p.hosting.map((site) => site.site)]);
+  for (const [name, value] of Object.entries(defines)) {
+    if (others.some((id) => mentionsProject(value, id))) {
+      return refuse("WEB_FOREIGN_PROJECT", `Web build define ${name} names another profile's project.`);
+    }
+  }
+  return accept();
+}
+
+/** Trigger family of a Functions endpoint, from the CLI or `__endpoint` shape. */
+export function triggerKind(endpoint) {
+  for (const kind of ["httpsTrigger", "callableTrigger", "eventTrigger", "scheduleTrigger",
+    "taskQueueTrigger", "blockingTrigger"]) {
+    if (endpoint && Object.hasOwn(endpoint, kind)) return kind;
+  }
+  return null;
+}
+
+function remoteName(row) {
+  const raw = row?.id ?? row?.name;
+  return typeof raw === "string" ? raw.split("/").at(-1) : null;
+}
+
+/**
+ * REQ-3-DEL-01 — remote Functions absent from the expected set. Any name
+ * outside `profile.allowedDeletions` refuses the whole phase before any
+ * mutation; otherwise the returned list is deleted one at a time.
+ */
+export function checkDeletionPlan({ response, expectedNames, profile }) {
+  const rows = Array.isArray(response?.result) ? response.result : null;
+  if (!rows || !Array.isArray(expectedNames) || expectedNames.length === 0) {
+    return refuse("FUNCTIONS_REMOTE_UNREADABLE", "The remote Functions inventory is unreadable.");
+  }
+  const names = rows.map(remoteName);
+  if (names.some((n) => n === null)) {
+    return refuse("FUNCTIONS_REMOTE_UNREADABLE", "A remote Function has no readable name.");
+  }
+  const expected = new Set(expectedNames);
+  const extra = [...new Set(names.filter((n) => !expected.has(n)))].sort();
+  const unexpected = extra.filter((n) => !profile.allowedDeletions.includes(n));
+  if (unexpected.length) {
+    return refuse(
+      "UNEXPECTED_REMOTE_FUNCTION",
+      `${profile.projectId} runs ${unexpected.length} Function(s) absent from this commit and not ` +
+        `listed in allowedDeletions: ${unexpected.join(", ")}. Nothing was mutated.`
+    );
+  }
+  return accept({ deletions: extra });
+}
+
+/**
+ * REQ-3-DEL-02 — an expected Function that exists remotely under another
+ * platform, region or trigger family cannot be updated in place: firebase-tools
+ * would skip or prompt. Refused before any mutation.
+ *
+ * `localEndpoints` maps each expected name to `{ platform, region, kind }`,
+ * read from the compiled code's `__endpoint` metadata.
+ */
+export function checkMigrationSafety({ response, localEndpoints, profile }) {
+  const rows = Array.isArray(response?.result) ? response.result : null;
+  if (!rows || !localEndpoints || typeof localEndpoints !== "object") {
+    return refuse("FUNCTIONS_REMOTE_UNREADABLE", "The remote Functions inventory or local endpoints are unreadable.");
+  }
+  const unsafe = [];
+  for (const row of rows) {
+    const name = remoteName(row);
+    const local = name ? localEndpoints[name] : undefined;
+    if (!local) continue; // not expected: DEL-01's business
+    const remoteRegion = row?.region;
+    const reasons = [];
+    if (row?.platform !== local.platform) reasons.push(`platform ${row?.platform} → ${local.platform}`);
+    if (remoteRegion !== local.region || local.region !== profile.region) reasons.push(`region ${remoteRegion} → ${local.region}`);
+    if (triggerKind(row) !== local.kind) reasons.push(`trigger ${triggerKind(row)} → ${local.kind}`);
+    if (reasons.length) unsafe.push(`${name} (${reasons.join("; ")})`);
+  }
+  if (unsafe.length) {
+    return refuse("UNSAFE_MIGRATION_REQUIRED", `In-place update impossible for: ${unsafe.join(", ")}. Nothing was mutated.`);
+  }
+  return accept();
 }
 
 /**
@@ -403,9 +775,9 @@ export function combineFailureWithRelease(original, release) {
   };
 }
 
-export function checkContractPrerequisite({ phase, proof, gitSha, functionsArtifactHash }) {
+export function checkContractPrerequisite({ phase, proof, gitSha, functionsArtifactHash, projectId }) {
   if (phase !== "contract") return accept();
-  if (!proof || proof.project !== ALLOWED_PROJECT || proof.phase !== "expand" ||
+  if (!proof || typeof projectId !== "string" || proof.project !== projectId || proof.phase !== "expand" ||
       proof.status !== "verified" || proof.gitSha !== gitSha ||
       proof.functionsArtifactHash !== functionsArtifactHash ||
       !/^sha256:[0-9a-f]{64}$/.test(String(proof.hostingArtifactHashes?.app ?? "")) ||
@@ -423,7 +795,7 @@ export function checkContractPrerequisite({ phase, proof, gitSha, functionsArtif
     return refuse(
       "CONTRACT_NEEDS_REMOTE_PROOF",
       "The 'contract' phase requires a matching, verified expand proof read " +
-        "from staging Firestore. A local .deploy/ manifest is writable by hand " +
+        "from the target project's Firestore. A local .deploy/ manifest is writable by hand " +
         "and cannot authorise restrictive Rules."
     );
   }
@@ -431,29 +803,29 @@ export function checkContractPrerequisite({ phase, proof, gitSha, functionsArtif
 }
 
 /** Fail closed when the remote Functions inventory is incomplete or malformed. */
-export function checkRemoteFunctions({ response, expectedNames }) {
+export function checkRemoteFunctions({ response, expectedNames, profile }) {
   const rows = Array.isArray(response?.result) ? response.result : null;
   if (!rows || !Array.isArray(expectedNames) || expectedNames.length === 0) {
     return refuse("FUNCTIONS_REMOTE_UNREADABLE", "The remote Functions inventory is unreadable.");
   }
   const actual = new Set(rows.map((row) => {
     const raw = row?.id ?? row?.name;
-    if (row?.region !== "europe-west1" || row?.runtime !== "nodejs22" ||
+    if (row?.region !== profile.region || row?.runtime !== profile.runtime ||
         row?.platform !== "gcfv2" || row?.state !== "ACTIVE") return null;
     return typeof raw === "string" ? raw.split("/").at(-1) : null;
   }).filter(Boolean));
   const missing = expectedNames.filter((name) => !actual.has(name));
   if (missing.length) {
-    return refuse("FUNCTIONS_REMOTE_MISSING", `Staging is missing ${missing.length} expected Function(s): ${missing.join(", ")}.`);
+    return refuse("FUNCTIONS_REMOTE_MISSING", `${profile.projectId} is missing ${missing.length} expected Function(s): ${missing.join(", ")}.`);
   }
   return accept({ observed: actual.size, expected: expectedNames.length });
 }
 
-/** Ensure each web build uses configuration issued by the staging project. */
-export function checkWebSdkConfig({ response, apiKey, appId, senderId }) {
+/** Ensure each web build uses configuration issued by the profile's project. */
+export function checkWebSdkConfig({ response, apiKey, appId, senderId, projectId }) {
   const file = response?.result?.fileContents;
   if (typeof file !== "string") {
-    return refuse("WEB_SDK_CONFIG_UNREADABLE", "Staging Firebase Web SDK configuration is unreadable.");
+    return refuse("WEB_SDK_CONFIG_UNREADABLE", "Firebase Web SDK configuration is unreadable.");
   }
   let config;
   try {
@@ -461,45 +833,36 @@ export function checkWebSdkConfig({ response, apiKey, appId, senderId }) {
     const last = file.lastIndexOf("}");
     config = JSON.parse(file.slice(first, last + 1));
   } catch {
-    return refuse("WEB_SDK_CONFIG_UNREADABLE", "Staging Firebase Web SDK configuration is not JSON.");
+    return refuse("WEB_SDK_CONFIG_UNREADABLE", "Firebase Web SDK configuration is not JSON.");
   }
-  if (config.projectId !== ALLOWED_PROJECT || config.apiKey !== apiKey ||
+  if (typeof projectId !== "string" || config.projectId !== projectId || config.apiKey !== apiKey ||
       config.appId !== appId || String(config.messagingSenderId) !== String(senderId)) {
-    return refuse("WEB_SDK_CONFIG_MISMATCH", "Web build configuration does not match the Firebase app registered on staging.");
+    return refuse("WEB_SDK_CONFIG_MISMATCH", "Web build configuration does not match the Firebase app registered on the target project.");
   }
   return accept();
 }
 
-export function checkStagingHostingTargets(rc, config) {
-  const targets = rc?.targets?.[ALLOWED_PROJECT]?.hosting;
+export function checkHostingTargets(rc, config, profile) {
+  const targets = rc?.targets?.[profile.projectId]?.hosting;
   const hosted = config?.hosting;
-  if (!Array.isArray(hosted) || hosted.length !== 2 ||
-      hosted[0]?.target !== "admin" || hosted[0]?.public !== "admin_panel/build/web" ||
-      hosted[1]?.target !== "app" || hosted[1]?.public !== "pharmapp_unified/build/web" ||
-      JSON.stringify(targets?.admin) !== JSON.stringify(["mediexchange-staging-admin"]) ||
-      JSON.stringify(targets?.app) !== JSON.stringify(["mediexchange-staging"])) {
-    return refuse("HOSTING_TARGET_MISMATCH", "Staging Hosting target mappings or build directories differ from the reviewed configuration.");
+  const sites = profile.hosting;
+  if (!Array.isArray(hosted) || hosted.length !== sites.length ||
+      sites.some((site, i) => hosted[i]?.target !== site.name || hosted[i]?.public !== `${site.dir}/build/web` ||
+        JSON.stringify(targets?.[site.name]) !== JSON.stringify([site.site]))) {
+    return refuse("HOSTING_TARGET_MISMATCH", `Hosting target mappings or build directories for ${profile.projectId} differ from the reviewed profile.`);
   }
   return accept();
 }
 
-export function checkStagingRuntimeEnv({ staging, generic }) {
-  const hasFlag = (text, value) => new RegExp(`^\\s*SANDBOX_ENABLED\\s*=\\s*${value}\\s*$`, "m").test(String(text ?? ""));
-  if (!hasFlag(staging, "true")) {
-    return refuse("STAGING_ENV_MISSING", "functions/.env.mediexchange-staging must set SANDBOX_ENABLED=true for the demo runtime.");
-  }
-  if (/^\s*SANDBOX_ENABLED\s*=/m.test(String(generic ?? ""))) {
-    return refuse("GENERIC_SANDBOX_ENV_FORBIDDEN", "functions/.env sets SANDBOX_ENABLED without a project suffix; remove the ambiguity before staging deployment.");
-  }
-  return accept();
-}
-
-export function checkContractRecord({ proof, gitSha, rulesHash }) {
-  if (proof?.contract?.gitSha !== gitSha || proof?.contract?.rulesHash !== rulesHash ||
-      !/^projects\/mediexchange-staging\/rulesets\/[^/]+$/.test(String(proof?.contract?.ruleset ?? "")) ||
+export function checkContractRecord({ proof, gitSha, rulesHash, projectId }) {
+  const rulesetPrefix = `projects/${projectId}/rulesets/`;
+  const ruleset = String(proof?.contract?.ruleset ?? "");
+  if (typeof projectId !== "string" ||
+      proof?.contract?.gitSha !== gitSha || proof?.contract?.rulesHash !== rulesHash ||
+      !ruleset.startsWith(rulesetPrefix) || !/^[^/]+$/.test(ruleset.slice(rulesetPrefix.length)) ||
       !/^sha256:[0-9a-f]{64}$/.test(String(rulesHash ?? "")) ||
       !Number.isFinite(Date.parse(proof?.contract?.verifiedAt ?? ""))) {
-    return refuse("RULES_CONTRACT_UNVERIFIED", "No matching remote record confirms that staging Rules were deployed for this commit.");
+    return refuse("RULES_CONTRACT_UNVERIFIED", "No matching remote record confirms that the Rules were deployed for this commit.");
   }
   return accept();
 }
@@ -599,7 +962,7 @@ export function checkNoConcurrentRun(lock, nowMs) {
       "LOCK_MALFORMED",
       "A deployment lock exists but cannot be read. Refusing rather than " +
         "assuming it is abandoned. Inspect and clear it with " +
-        "`npm run deploy:staging -- --release-lock`."
+        "`npm run deploy -- --release-lock`."
     );
   }
   const ageS = Math.round((nowMs - Number(lock.startedAtMs)) / 1000);
@@ -608,7 +971,7 @@ export function checkNoConcurrentRun(lock, nowMs) {
     `A deployment is in progress: phase '${lock.phase}', pid ${lock.pid}, ` +
       `owner ${lock.owner ?? "unknown"}, started ${ageS}s ago.\n` +
       `If that run is dead, release it explicitly with ` +
-      `\`npm run deploy:staging -- --release-lock\`.`
+      `\`npm run deploy -- --release-lock\`.`
   );
 }
 
@@ -634,6 +997,8 @@ export const PHASE_REQUIRED_TOOLS = Object.freeze({
   // Every phase repeats the Rules emulator gate. Expand also builds both web
   // targets before any remote mutation.
   expand: ["node", "npm", "java", "flutter"],
+  // L5: staging only (profile phases).
+  recette: ["node", "npm", "java"],
   contract: ["node", "npm", "java"],
   verify: ["node", "npm", "java"],
 });
@@ -651,6 +1016,7 @@ export const PHASE_REQUIRED_TOOLS = Object.freeze({
 export const PHASE_REQUIRED_FIREBASE = Object.freeze([
   "preflight",
   "expand",
+  "recette",
   "contract",
   "verify",
 ]);
@@ -729,8 +1095,14 @@ export function checkFirebaseRuntime(phase, resolution) {
   return accept({ required: true, version: resolution.version ?? null });
 }
 
-export function checkRequiredTools(phase, available) {
-  const required = PHASE_REQUIRED_TOOLS[phase] ?? [];
+/**
+ * The deploy stage neither tests nor builds: no emulator (Java), no Flutter.
+ * It needs Node and npm to install, run the CLI and its predeploy hook.
+ */
+export const DEPLOY_STAGE_REQUIRED_TOOLS = Object.freeze(["node", "npm"]);
+
+export function checkRequiredTools(phase, available, stage = null) {
+  const required = stage === "deploy" ? DEPLOY_STAGE_REQUIRED_TOOLS : PHASE_REQUIRED_TOOLS[phase] ?? [];
   const missing = required.filter((t) => !available?.[t]);
   if (missing.length) {
     return refuse(
@@ -873,7 +1245,35 @@ export function checkNoGitDrift({
   return accept({ sha: finalSha, branch: finalBranch });
 }
 
+/**
+ * CI mode (deploy.yml): the job checks out the dispatched SHA, so HEAD is
+ * detached and there is no branch to compare with the server. What must hold
+ * is that HEAD is exactly the SHA the operator dispatched (REQ-3-PROMO-06).
+ * Ancestry against `main` is the `gate` job's business (REQ-3-PROMO-07).
+ */
+export function checkCiCheckout({ headSha, expectedSha }) {
+  if (!/^[0-9a-f]{40}$/.test(String(expectedSha ?? ""))) {
+    return refuse("DEPLOY_SHA_INVALID", "PHARMAPP_DEPLOY_SHA must be a full 40-character lowercase commit SHA.");
+  }
+  if (headSha !== expectedSha) {
+    return refuse("DEPLOY_SHA_MISMATCH", `The checkout is ${String(headSha).slice(0, 8)}, not the dispatched ${expectedSha.slice(0, 8)}.`);
+  }
+  return accept({ sha: headSha });
+}
+
+/** CI counterpart of checkNoGitDrift: same SHA, still clean. */
+export function checkNoCiDrift({ initialSha, finalStatus, finalSha }) {
+  if (String(finalStatus ?? "").trim() !== "") {
+    return refuse("GIT_DRIFT_DIRTY", "The checkout was modified during the run.");
+  }
+  if (finalSha !== initialSha) {
+    return refuse("GIT_DRIFT_HEAD_MOVED", `HEAD moved during the run: ${String(initialSha).slice(0, 8)} → ${String(finalSha).slice(0, 8)}.`);
+  }
+  return accept({ sha: finalSha });
+}
+
 export function buildManifest({
+  projectId,
   phase,
   gitSha,
   branch,
@@ -889,7 +1289,7 @@ export function buildManifest({
     versions[tool] = normaliseToolVersion(toolVersions?.[tool], tool);
   }
   return {
-    project: ALLOWED_PROJECT,
+    project: projectId,
     authoritative: false,
     phase,
     gitSha,
@@ -904,10 +1304,24 @@ export function buildManifest({
 }
 
 /** Anything resembling a credential must never reach a log or a manifest. */
-export function redactSecrets(text) {
+/**
+ * REQ-3-GHA-08: the recette passwords (environment secrets) have no
+ * recognisable shape, so they are redacted by value.
+ */
+export function recettePasswords(env) {
+  return Object.entries(env ?? {})
+    .filter(([k, v]) => /^PHARMAPP_RECETTE_[A-Z]+_PASSWORD$/.test(k) && typeof v === "string" && v.length >= 6)
+    .map(([, v]) => v);
+}
+
+export function redactSecrets(text, literals = []) {
   if (typeof text !== "string") return text;
+  for (const value of literals) text = text.split(value).join("[REDACTED_PASSWORD]");
   return text
     .replace(/AIza[0-9A-Za-z_\-]{20,}/g, "[REDACTED_API_KEY]")
+    // REQ-3-GHA-08: Google OAuth access tokens and JWTs (OIDC, STS).
+    .replace(/ya29\.[0-9A-Za-z_\-.]{10,}/g, "[REDACTED_ACCESS_TOKEN]")
+    .replace(/\beyJ[0-9A-Za-z_\-]{8,}\.[0-9A-Za-z_\-]{8,}\.[0-9A-Za-z_\-]{8,}/g, "[REDACTED_JWT]")
     .replace(/\b\d{10,}:[A-Za-z0-9_\-]{20,}\b/g, "[REDACTED_APP_ID]")
     .replace(/(--dart-define=[A-Z_]*(?:KEY|SECRET|TOKEN|ID)=)\S+/g, "$1[REDACTED]")
     .replace(/("?(?:apiKey|appId|messagingSenderId)"?\s*[:=]\s*)"[^"]+"/gi, '$1"[REDACTED]"');

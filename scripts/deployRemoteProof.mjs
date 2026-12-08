@@ -1,11 +1,12 @@
-/** Read-only remote release inspection for the staging deployer. */
+/**
+ * Read-only remote release inspection for the deployer. Every project-specific
+ * value comes from the deployment profile (step-3 contract, L1).
+ */
 import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { gzipSync, inflateRawSync } from "node:zlib";
 
-const PROJECT = "mediexchange-staging";
-const REGION = "europe-west1";
 const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
 
 /** Hash the exact files in a Cloud Functions source ZIP, without extracting it. */
@@ -106,7 +107,11 @@ export function resolvedFunctionSource(buildConfig) {
   return { bucket: source.bucket, object: source.object, generation: String(source.generation) };
 }
 
-export function remoteClient(credential) {
+export function remoteClient(credential, profile) {
+  const PROJECT = profile.projectId;
+  const REGION = profile.region;
+  const RUNTIME = profile.runtime;
+  const SITES = profile.hosting.map((h) => h.site);
   async function request(url, { json = true } = {}) {
     const token = await credential.getAccessToken();
     const response = await fetch(url, { headers: { Authorization: `Bearer ${token.access_token}` }, signal: AbortSignal.timeout(60_000) });
@@ -120,7 +125,7 @@ export function remoteClient(credential) {
       const fn = await request(`https://cloudfunctions.googleapis.com/v2/projects/${PROJECT}/locations/${REGION}/functions/${name}`);
       const source = resolvedFunctionSource(fn.buildConfig);
       if (fn.name !== `projects/${PROJECT}/locations/${REGION}/functions/${name}` ||
-          fn.state !== "ACTIVE" || fn.buildConfig?.runtime !== "nodejs22" ||
+          fn.state !== "ACTIVE" || fn.buildConfig?.runtime !== RUNTIME ||
           !fn.serviceConfig?.revision || !/^https:\/\//.test(fn.serviceConfig?.uri ?? "")) {
         throw new Error(`Function ${name} has no verifiable source revision`);
       }
@@ -141,7 +146,7 @@ export function remoteClient(credential) {
       return true;
     },
     async hosting(site) {
-      if (!["mediexchange-staging", "mediexchange-staging-admin"].includes(site)) throw new Error("Unexpected Hosting site");
+      if (!SITES.includes(site)) throw new Error("Unexpected Hosting site");
       const channel = await request(`${hostingBase}/projects/${PROJECT}/sites/${site}/channels/live`);
       const version = channel.release?.version?.name?.replace(/^projects\/[^/]+\//, "");
       if (!version?.startsWith(`sites/${site}/versions/`)) throw new Error(`Hosting ${site} has no live version`);
@@ -168,15 +173,31 @@ export function remoteClient(credential) {
   };
 }
 
+/**
+ * Checks a deployed Function's runtime variables against the profile:
+ * `{ SANDBOX_ENABLED: "true" }` requires the value, `{ SANDBOX_ENABLED: null }`
+ * requires its ABSENCE (prod). Only SANDBOX_ENABLED is read remotely today.
+ */
+export function checkRemoteFunctionEnv(metadata, expectedEnv) {
+  for (const [key, value] of Object.entries(expectedEnv ?? {})) {
+    if (key !== "SANDBOX_ENABLED") throw new Error(`Unsupported remote env check: ${key}`);
+    if (metadata.sandboxEnabled !== value) {
+      throw new Error(`Function ${metadata.name} runs with SANDBOX_ENABLED=${metadata.sandboxEnabled ?? "<absent>"}, ` +
+        `expected ${value ?? "<absent>"}`);
+    }
+  }
+}
+
 /** Compare every deployed Function's immutable source generation with the tested payload. */
-export async function inspectFunctionSet(client, names, expectedHash = null, backupDir = null) {
+export async function inspectFunctionSet(client, names, expectedHash = null, backupDir = null, expectedEnv = null) {
   const result = [];
   if (backupDir) fs.mkdirSync(backupDir, { recursive: true });
   for (let i = 0; i < names.length; i += 4) {
     const batch = await Promise.all(names.slice(i, i + 4).map(async (name) => {
       const metadata = await client.functionSource(name);
-      if (expectedHash && metadata.sandboxEnabled !== "true") {
-        throw new Error(`Function ${name} does not run with staging SANDBOX_ENABLED=true`);
+      if (expectedHash) {
+        if (!expectedEnv) throw new Error("A hash check requires the profile's expected runtime env");
+        checkRemoteFunctionEnv(metadata, expectedEnv);
       }
       const archive = await client.sourceZip(metadata.source);
       const artifact = hashSourceZip(archive);
@@ -193,7 +214,7 @@ export async function inspectFunctionSet(client, names, expectedHash = null, bac
 /** Detect a redeploy or runtime configuration change between expand and contract. */
 export function compareFunctionRevisions(expanded, live) {
   if (!Array.isArray(expanded) || !Array.isArray(live) || expanded.length !== live.length) {
-    throw new Error("Staging Function inventory changed since expand");
+    throw new Error("Function inventory changed since expand");
   }
   const before = new Map(expanded.map((fn) => [fn.name, fn]));
   for (const fn of live) {

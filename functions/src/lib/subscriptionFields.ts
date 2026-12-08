@@ -22,7 +22,7 @@
  *
  * Legitimate producers are all Admin SDK (createPharmacyRegistration,
  * startTrialForPharmacy, adminVerifyPharmacyLicense,
- * sandboxSubscriptionSuccess, devSubscription) and bypass rules entirely.
+ * sandboxSubscriptionSuccess) and bypass rules entirely.
  * No client write path produces them — verified across pharmapp_unified,
  * shared and admin_panel.
  *

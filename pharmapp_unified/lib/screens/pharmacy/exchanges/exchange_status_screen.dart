@@ -380,37 +380,9 @@ class ExchangeStatusScreen extends StatelessWidget {
 
                               final deliveryData =
                                   snapshot.data!.data() as Map<String, dynamic>;
-                              final status =
-                                  (deliveryData['status'] ?? 'pending')
-                                      .toString();
-                              final courierId =
-                                  deliveryData['courierId']?.toString();
-                              final paymentStatus =
-                                  deliveryData['paymentStatus']?.toString();
-
-                              return Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  _buildDetailRow('Status', status),
-                                  if (courierId != null && courierId.isNotEmpty)
-                                    _buildDetailRow('Courier', courierId),
-                                  if (paymentStatus != null &&
-                                      paymentStatus.isNotEmpty)
-                                    _buildDetailRow('Payment', paymentStatus),
-                                  if (kUseStaging) ...[
-                                    const SizedBox(height: 12),
-                                    const Divider(),
-                                    DemoDeliveryActions(
-                                      deliveryId: linkedDeliveryId,
-                                      currentStatus: status,
-                                      journey: deliveryData['sandboxJourney']
-                                          as Map<String, dynamic>?,
-                                      readOnly: (courierId != null && courierId.isNotEmpty) ||
-                                          (deliveryData['stockTransit'] as Map<String, dynamic>?)?['version'] == 1,
-                                      allowReset: false,
-                                    ),
-                                  ],
-                                ],
+                              return DeliveryStatusDetails(
+                                deliveryId: linkedDeliveryId,
+                                deliveryData: deliveryData,
                               );
                             },
                           ),
@@ -424,27 +396,7 @@ class ExchangeStatusScreen extends StatelessWidget {
 
                 if (proposal.status == ProposalStatus.accepted &&
                     linkedDeliveryId != null)
-                  Container(
-                    padding: const EdgeInsets.all(12),
-                    decoration: BoxDecoration(
-                      color: Colors.blue.shade50,
-                      borderRadius: BorderRadius.circular(8),
-                    ),
-                    child: Row(
-                      children: [
-                        Icon(Icons.info_outline, color: Colors.blue.shade700),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: Text(
-                            kUseStaging
-                                ? 'Demo mode — use the delivery controls above to walk the delivery through its steps. The status refreshes in real time.'
-                                : 'Delivery is in progress. Assigned courier updates completion from the courier app.',
-                            style: TextStyle(color: Colors.blue.shade700),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
+                  const DeliveryProgressNotice(),
               ],
             ),
           );
@@ -476,26 +428,8 @@ class ExchangeStatusScreen extends StatelessWidget {
     );
   }
 
-  Widget _buildDetailRow(String label, String value) {
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 8.0),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          SizedBox(
-            width: 120,
-            child: Text(
-              '$label:',
-              style: const TextStyle(fontWeight: FontWeight.w600),
-            ),
-          ),
-          Expanded(
-            child: Text(value),
-          ),
-        ],
-      ),
-    );
-  }
+  Widget _buildDetailRow(String label, String value) =>
+      _exchangeDetailRow(label, value);
 
   Color _getStatusColor(ProposalStatus status) {
     switch (status) {
@@ -591,9 +525,125 @@ class ExchangeStatusScreen extends StatelessWidget {
   }
 }
 
+/// Body of the "Delivery Status" card once the delivery doc is loaded.
+///
+/// Extracted from [ExchangeStatusScreen] (step 3 / L8) so the
+/// `SANDBOX_UX`-gated demo controls can be widget-tested for both flag
+/// values without Firestore.
+class DeliveryStatusDetails extends StatelessWidget {
+  final String deliveryId;
+  final Map<String, dynamic> deliveryData;
+
+  /// Test seam: forces the `SANDBOX_UX` branch. `null` (always, in
+  /// production code) means the build flag [kSandboxUx].
+  @visibleForTesting
+  final bool? sandboxUxOverride;
+
+  const DeliveryStatusDetails({
+    super.key,
+    required this.deliveryId,
+    required this.deliveryData,
+    this.sandboxUxOverride,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final sandboxUx = sandboxUxOverride ?? kSandboxUx;
+    final status = (deliveryData['status'] ?? 'pending').toString();
+    final courierId = deliveryData['courierId']?.toString();
+    final paymentStatus = deliveryData['paymentStatus']?.toString();
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _exchangeDetailRow('Status', status),
+        if (courierId != null && courierId.isNotEmpty)
+          _exchangeDetailRow('Courier', courierId),
+        if (paymentStatus != null && paymentStatus.isNotEmpty)
+          _exchangeDetailRow('Payment', paymentStatus),
+        if (sandboxUx) ...[
+          const SizedBox(height: 12),
+          const Divider(),
+          DemoDeliveryActions(
+            deliveryId: deliveryId,
+            currentStatus: status,
+            journey: deliveryData['sandboxJourney'] as Map<String, dynamic>?,
+            readOnly: (courierId != null && courierId.isNotEmpty) ||
+                (deliveryData['stockTransit']
+                        as Map<String, dynamic>?)?['version'] ==
+                    1,
+            allowReset: false,
+          ),
+        ],
+      ],
+    );
+  }
+}
+
+/// Label/value row shared by [ExchangeStatusScreen] and [DeliveryStatusDetails].
+Widget _exchangeDetailRow(String label, String value) {
+  return Padding(
+    padding: const EdgeInsets.only(bottom: 8.0),
+    child: Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        SizedBox(
+          width: 120,
+          child: Text(
+            '$label:',
+            style: const TextStyle(fontWeight: FontWeight.w600),
+          ),
+        ),
+        Expanded(
+          child: Text(value),
+        ),
+      ],
+    ),
+  );
+}
+
+/// Info banner under an accepted proposal with a delivery. Text depends on
+/// `SANDBOX_UX` (demo instructions vs. production wording).
+class DeliveryProgressNotice extends StatelessWidget {
+  /// Test seam, same contract as [DeliveryStatusDetails.sandboxUxOverride].
+  @visibleForTesting
+  final bool? sandboxUxOverride;
+
+  const DeliveryProgressNotice({super.key, this.sandboxUxOverride});
+
+  static const String sandboxText =
+      'Demo mode — use the delivery controls above to walk the delivery through its steps. The status refreshes in real time.';
+  static const String prodText =
+      'Delivery is in progress. Assigned courier updates completion from the courier app.';
+
+  @override
+  Widget build(BuildContext context) {
+    final sandboxUx = sandboxUxOverride ?? kSandboxUx;
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: Colors.blue.shade50,
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Row(
+        children: [
+          Icon(Icons.info_outline, color: Colors.blue.shade700),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              sandboxUx ? sandboxText : prodText,
+              style: TextStyle(color: Colors.blue.shade700),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 /// "Demo delivery controls" — staging-only manual progression embedded in the
-/// Delivery Status card. Rendered only under `if (kUseStaging)` (the subtree
-/// tree-shakes out of prod builds). GPS-free: every step is a button that
+/// Delivery Status card. Rendered only when `SANDBOX_UX` is on
+/// ([DeliveryStatusDetails]). GPS-free: every step is a button that
 /// calls `sandboxDeliveryAdvance` with the next journey action; the backend
 /// is authoritative (`confirm_delivered` runs the canonical settlement).
 ///

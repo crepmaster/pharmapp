@@ -18,7 +18,7 @@ import {
   walletOwnerRefusalHttpStatus,
 } from "./lib/walletOwnerCurrency.js";
 import { majorToWalletUnits, type WalletOwnerKind } from "./lib/moneyUnits.js";
-import { resolveProjectId } from "./lib/sandboxGate.js";
+import { isSandboxEnabled, resolveProjectId } from "./lib/sandboxGate.js";
 // 👉 expose aussi la tâche planifiée
 export { expireExchangeHolds } from "./scheduled.js";
 
@@ -1006,9 +1006,11 @@ export {
 
 // ========== SANDBOX TESTING ==========
 
-// 🔒 Sandbox environment guard: blocks sandbox functions outside the emulator
+// 🔒 Sandbox environment guard: single policy in lib/sandboxGate
+// (SANDBOX_ENABLED=true AND project in the exact allowlist; FUNCTIONS_EMULATOR
+// activates nothing).
 function isSandboxAllowed(): boolean {
-  return process.env.FUNCTIONS_EMULATOR === "true" || process.env.SANDBOX_ENABLED === "true";
+  return isSandboxEnabled();
 }
 
 /**

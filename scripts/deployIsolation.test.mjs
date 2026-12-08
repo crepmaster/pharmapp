@@ -173,7 +173,7 @@ describe("REQ-CLI-LOCAL-01 — the wrapper exposes capabilities, not a passthrou
     const r = await runCommand(process.execPath, [WRAPPER, "deploy"], { cwd: REPO });
     assert.equal(r.ok, false);
     assert.match(r.message, /MODE_FORBIDDEN/);
-    assert.match(r.message, /deploy:staging/); // points at the supported path
+    assert.match(r.message, /npm run deploy -- <phase>/); // points at the supported path
   });
 });
 
@@ -222,7 +222,7 @@ describe("REQ-WRAP-PATH-01 — resolution is anchored to the wrapper, not the cw
 // ---------------------------------------------------------------------------
 
 describe("REQ-C-FB-01 — the preflight installs, verifies and runs Rules, in that order", () => {
-  const src = () => fs.readFileSync(path.join(HERE, "deploy-staging.mjs"), "utf8");
+  const src = () => fs.readFileSync(path.join(HERE, "deploy.mjs"), "utf8").replace(/\r\n/g, "\n");
   const at = (needle) => {
     const i = src().indexOf(needle);
     assert.notEqual(i, -1, `preflight does not contain: ${needle}`);
@@ -246,7 +246,7 @@ describe("REQ-C-FB-01 — the preflight installs, verifies and runs Rules, in th
     // not having installed yet; testing before resolving would let the Rules
     // gate be skipped silently.
     const install = at('["ci", "--prefix", "tools/deploy"]');
-    const resolve = at('resolveFirebaseCli(path.join(ROOT, "tools", "deploy"))');
+    const resolve = at("deps.resolveFirebaseCli()");
     const version = at("checkFirebaseCliVersion({");
     const build = at('"run", "build"');
     const rules = at('"run", "test:rules"');
@@ -268,12 +268,13 @@ describe("REQ-C-FB-01 — the preflight installs, verifies and runs Rules, in th
     // The contract's ordering: nothing writes a success manifest if the hash
     // or the drift check refuses, and the lock is not released before either.
     const rules = at('"run", "test:rules"');
-    const hash = at("hashFunctionsArtifact(");
-    const drift = at("checkNoGitDrift({");
-    const manifest = at("fs.writeFileSync(out");
+    // First occurrences are the build part's (it precedes the deploy stage).
+    const hash = at("const artefact = hashFunctionsPayload();");
+    const drift = at("must(await driftVerdict())");
+    const manifest = at("deps.fs.writeText(out");
     // The release call inside die() appears first in source; take the one that
     // follows the manifest, which is the success-path release.
-    const successRelease = src().indexOf("releaseOwnLock(LOCK, ownedLockUuid)", manifest);
+    const successRelease = src().indexOf("deps.lock.release(ownedLockUuid)", manifest);
     assert.ok(rules < hash, "hash computed before Rules ran");
     assert.ok(hash < drift, "drift checked before the hash");
     assert.ok(drift < manifest, "manifest written before the drift check");
@@ -301,7 +302,7 @@ describe("REQ-C-FB-01 — the preflight installs, verifies and runs Rules, in th
   });
 
   test("the lock is acquired before any installation mutates node_modules", () => {
-    assert.ok(at("acquireLock(LOCK") < at('["ci", "--prefix", "functions"]'));
+    assert.ok(at("deps.lock.acquire(") < at('["ci", "--prefix", "functions"]'));
   });
 
   test("the CLI-resolved message names tools/deploy, its actual source", () => {
@@ -314,22 +315,31 @@ describe("REQ-C-FB-01 — the preflight installs, verifies and runs Rules, in th
 });
 
 describe("staging phase ordering", () => {
-  const source = () => fs.readFileSync(path.join(HERE, "deploy-staging.mjs"), "utf8");
+  const source = () => fs.readFileSync(path.join(HERE, "deploy.mjs"), "utf8").replace(/\r\n/g, "\n");
   test("expand mutates indexes, then Functions, then both Hosting sites before recording proof", () => {
     const body = source().slice(source().indexOf('if (phase === "expand") {', source().indexOf("async function firebaseMutation")));
     const index = body.indexOf('firebaseMutation("Firestore indexes"');
     const functions = body.indexOf('firebaseMutation("Functions"');
     const hosting = body.indexOf('firebaseMutation(`${site.name} Hosting`');
-    const proof = body.indexOf("await proofRef.set({");
+    const proof = body.indexOf("await store.setProof({");
     assert.ok(index >= 0 && index < functions && functions < hosting && hosting < proof);
-    assert.ok(body.indexOf("await remoteInventory()") < proof);
-    assert.ok(body.indexOf("await remoteHealth()") < proof);
-    assert.ok(body.indexOf("await remoteHosting(site, site.indexHash)") < proof);
+    // Every needle must be FOUND: an absent one (-1) would pass `< proof`
+    // vacuously (architect review, MINEUR 3).
+    for (const needle of ["await remoteInventory()", "await remoteHealth()", "await remoteHosting(site, site.indexHash)"]) {
+      const at = body.indexOf(needle);
+      assert.ok(at >= 0, `expand body does not contain: ${needle}`);
+      assert.ok(at < proof, `${needle} comes after the proof is recorded`);
+    }
   });
   test("contract reads matching remote proof before restrictive Rules", () => {
-    const body = source().slice(source().indexOf("} else {\n    const proof = await remoteProof();"));
-    assert.ok(body.indexOf("await remoteProof()") < body.indexOf('firebaseMutation("Firestore Rules"'));
-    assert.ok(body.indexOf('must(checkContractPrerequisite({ phase: "contract", proof') < body.indexOf('firebaseMutation("Firestore Rules"'));
+    const body = source().slice(source().indexOf("} else {\n      const proof = await remoteProof();"));
+    assert.ok(body.length > 0 && body.startsWith("} else {"), "contract branch not found in deploy.mjs");
+    const rules = body.indexOf('firebaseMutation("Firestore Rules"');
+    assert.ok(rules >= 0, "contract branch does not mutate the Rules");
+    for (const needle of ["await remoteProof()", 'must(checkContractPrerequisite({ phase: "contract", proof']) {
+      const at = body.indexOf(needle);
+      assert.ok(at >= 0 && at < rules, `${needle} absent or after the Rules mutation`);
+    }
   });
 });
 
@@ -375,7 +385,7 @@ describe("REQ-MSG — no executable script claims the CLI comes from functions",
     // Sanity: discovery actually reached the two files that were corrected,
     // otherwise an empty scan would pass vacuously.
     assert.ok(
-      files.some((f) => f.endsWith("deploy-staging.mjs")) &&
+      files.some((f) => f.endsWith(`${path.sep}deploy.mjs`)) &&
         files.some((f) => f.endsWith("firebase-emulators.mjs")),
       "discovery missed known executable scripts"
     );
@@ -966,8 +976,9 @@ describe("REQ-CONFIG-SINGLE-01 — exactly one Firebase configuration may target
   test("the root config is the one the deployer actually reads", () => {
     // REQ-CONFIG-ROOT-01: the deployer resolves ROOT from its own file
     // location, not from the caller's cwd.
-    const src = fs.readFileSync(path.join(HERE, "deploy-staging.mjs"), "utf8");
-    assert.match(src, /path\.join\(ROOT, "firebase\.json"\)/);
+    const src = fs.readFileSync(path.join(HERE, "deploy.mjs"), "utf8").replace(/\r\n/g, "\n");
+    assert.match(src, /readText\("firebase\.json"\)/);
+    assert.match(src, /export function realDeps\(\{ root = ROOT,/);
     assert.match(src, /const ROOT = path\.resolve\(path\.dirname\(fileURLToPath\(import\.meta\.url\)\)/);
   });
 

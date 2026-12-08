@@ -1,83 +1,25 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
-import 'package:firebase_core/firebase_core.dart';
-import 'package:firebase_auth/firebase_auth.dart';
-import 'package:cloud_firestore/cloud_firestore.dart';
-import 'package:cloud_functions/cloud_functions.dart';
 import 'package:google_fonts/google_fonts.dart';
-import 'package:pharmapp_shared/config/build_flags.dart';
-import 'firebase_options.dart';
+import 'package:pharmapp_shared/config/firebase_bootstrap.dart';
 import 'navigation/role_router.dart';
 import 'blocs/unified_auth_bloc.dart';
 import 'screens/landing/app_selection_screen.dart';
 
-// Sprint 5 phase 1 — emulator wiring gated by --dart-define flags. The
-// production build never sees `useEmulator=true`, so the prod app never
-// resolves localhost. To run against the local Firebase Emulator Suite :
-//
-//   flutter run -d chrome --web-port=8086 \
-//     --dart-define=USE_EMULATOR=true \
-//     --dart-define=FIREBASE_PROJECT_ID=demo-pharmapp
-//
-// `firebase_options.dart` hardcodes the prod `projectId` ('mediexchange'),
-// so we MUST override `projectId` in `FirebaseOptions` when using the
-// emulator — otherwise the seed (which writes to `demo-pharmapp`) and the
-// app (which would read from `mediexchange`) would look at different
-// emulator namespaces.
-// `kUseEmulator` / `kUseStaging` come from `pharmapp_shared/config/build_flags.dart`
-// (single source of truth). The `_emulator*` / `_staging*` formatters below
-// stay local to this file because they are Firebase-options-specific.
-const _emulatorProjectId =
-    String.fromEnvironment('FIREBASE_PROJECT_ID', defaultValue: 'demo-pharmapp');
-const _emulatorHost =
-    String.fromEnvironment('EMULATOR_HOST', defaultValue: 'localhost');
-
-// Sprint 5 phase 2 — staging wiring. A `USE_STAGING=true` build initialises
-// Firebase against the real staging project (mediexchange-staging) instead of
-// prod. The staging config is passed via `--dart-define` (NOT committed — keys
-// stay out of source per CLAUDE.md "Testing phase"). Prod build sees neither
-// flag → DefaultFirebaseOptions (mediexchange). Build example:
-//
-//   flutter build web \
-//     --dart-define=USE_STAGING=true \
-//     --dart-define=STAGING_API_KEY=... \
-//     --dart-define=STAGING_APP_ID=... \
-//     --dart-define=STAGING_SENDER_ID=... \
-//     --dart-define=STAGING_PROJECT_ID=mediexchange-staging
-const _stagingApiKey = String.fromEnvironment('STAGING_API_KEY');
-const _stagingAppId = String.fromEnvironment('STAGING_APP_ID');
-const _stagingSenderId = String.fromEnvironment('STAGING_SENDER_ID');
-const _stagingProjectId =
-    String.fromEnvironment('STAGING_PROJECT_ID', defaultValue: 'mediexchange-staging');
-
+// Step 3 / L8 — one Firebase init for staging, prod and the emulator,
+// parameterised only by `--dart-define`s (see
+// `pharmapp_shared/config/firebase_init_config.dart`):
+//   PHARMAPP_FIREBASE_PROJECT_ID / _API_KEY / _APP_ID / _SENDER_ID (no
+//   default; an empty one refuses to start), USE_EMULATOR=true as an explicit
+//   third branch (still requires PHARMAPP_FIREBASE_PROJECT_ID), SANDBOX_UX for
+//   demo behaviour only. `firebase_options.dart` is no longer imported.
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
 
-  await Firebase.initializeApp(
-    options: kUseEmulator
-        ? const FirebaseOptions(
-            apiKey: 'demo-api-key',
-            appId: '1:123:web:demo',
-            messagingSenderId: '123',
-            projectId: _emulatorProjectId,
-            authDomain: 'localhost',
-          )
-        : kUseStaging
-            ? const FirebaseOptions(
-                apiKey: _stagingApiKey,
-                appId: _stagingAppId,
-                messagingSenderId: _stagingSenderId,
-                projectId: _stagingProjectId,
-                authDomain: '$_stagingProjectId.firebaseapp.com',
-              )
-            : DefaultFirebaseOptions.currentPlatform,
-  );
-
-  if (kUseEmulator) {
-    await FirebaseAuth.instance.useAuthEmulator(_emulatorHost, 9099);
-    FirebaseFirestore.instance.useFirestoreEmulator(_emulatorHost, 8080);
-    FirebaseFunctions.instanceFor(region: 'europe-west1')
-        .useFunctionsEmulator(_emulatorHost, 5001);
+  final configError = await initializeFirebaseForBuild();
+  if (configError != null) {
+    runApp(FirebaseConfigErrorApp(error: configError));
+    return;
   }
 
   runApp(const PharmAppUnified());

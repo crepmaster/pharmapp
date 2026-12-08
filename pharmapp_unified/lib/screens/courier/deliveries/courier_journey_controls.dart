@@ -4,15 +4,15 @@ import 'package:flutter/material.dart';
 
 import '../../../models/delivery_journey.dart';
 
-/// Staging-only actionable delivery timeline, on the COURIER's own screen.
+/// SANDBOX_UX-only actionable delivery timeline, on the COURIER's own screen.
 ///
 /// The demo runs on the Web with no GPS and no QR scanning, so each journey
 /// step has to be assertable by hand. The pharmacy panel
 /// (`DemoDeliveryActions`) did that first; this puts the same progression
 /// where it belongs — with the courier actually performing the delivery.
 ///
-/// It is rendered under
-/// `if (kUseStaging)`, so the whole subtree tree-shakes out of a prod build.
+/// It is rendered only when `SANDBOX_UX` is on (`ActiveDeliveryScreen`,
+/// step 3 / L8): staging builds only.
 ///
 /// The state machine comes from `delivery_journey.dart`, shared with the
 /// pharmacy panel: two client-side machines for one backend contract would

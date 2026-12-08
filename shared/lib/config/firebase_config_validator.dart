@@ -30,8 +30,14 @@ class FirebaseConfigValidator {
   
   /// Checks if the project ID follows expected naming conventions
   static bool _isValidProjectId(String projectId) {
-    // PharmApp uses 'mediexchange' for production
-    const validProjects = ['mediexchange', 'mediexchange-dev', 'mediexchange-test'];
+    // PharmApp uses 'mediexchange' for production and 'mediexchange-staging'
+    // for staging (step 3 / L8: the same init code serves both).
+    const validProjects = [
+      'mediexchange',
+      'mediexchange-staging',
+      'mediexchange-dev',
+      'mediexchange-test',
+    ];
     return validProjects.contains(projectId);
   }
   
@@ -61,7 +67,7 @@ class FirebaseConfigValidator {
         plugin: 'firebase_core',
         code: 'invalid-configuration',
         message: 'Invalid Firebase configuration detected. '
-                'Please check your firebase_options.dart file.',
+                'Please check the PHARMAPP_FIREBASE_* dart-defines.',
       );
     }
     

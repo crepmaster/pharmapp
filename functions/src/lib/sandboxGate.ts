@@ -2,9 +2,15 @@
  * Sandbox gate — single source of truth for the two staging-only bypass
  * mechanisms used by demo/test callables.
  *
- *   1. `isSandboxEnabled()` : reads `process.env.SANDBOX_ENABLED`. This flag
- *      is set exclusively on the staging functions env (`functions/.env.mediexchange-staging`,
- *      gitignored). Prod (`mediexchange`) never carries it.
+ *   1. `isSandboxEnabled()` : the ONLY activation condition for every sandbox
+ *      path: `SANDBOX_ENABLED === "true"` AND the runtime project id is in
+ *      `SANDBOX_ALLOWED_PROJECT_IDS` (exact match, no wildcard). The flag is
+ *      set on the staging functions env (`functions/.env.mediexchange-staging`)
+ *      and, for local emulator runs, in an untracked `.env.local`. Prod
+ *      (`mediexchange`) never carries it, and would be refused if it did.
+ *      `FUNCTIONS_EMULATOR` activates NOTHING: it is not a reserved key of
+ *      the `.env` files read by firebase-tools, so a deployed env file could
+ *      carry it (step-3 contract §2.3-13, L7).
  *
  *   2. `SANDBOX_ACCOUNT_PATTERNS` : the email patterns that identify a test
  *      account (currently only `*@promoshake.net` per the initial design).
@@ -34,8 +40,20 @@ export const SANDBOX_ACCOUNT_PATTERNS: readonly RegExp[] = [
 ];
 
 /** True iff the `SANDBOX_ENABLED` env var is set on this function's env. */
-export function isSandboxEnabled(): boolean {
+function isSandboxFlagSet(): boolean {
   return process.env.SANDBOX_ENABLED === "true";
+}
+
+/**
+ * True iff sandbox behaviour is active: flag set AND project allowed.
+ * Every sandbox path must go through this function (directly or via
+ * `isSandboxDemoCaller`), so that each site refuses on its own, not only
+ * through the module-load assertion of other modules.
+ */
+export function isSandboxEnabled(): boolean {
+  if (!isSandboxFlagSet()) return false;
+  const projectId = resolveProjectId();
+  return projectId !== null && SANDBOX_ALLOWED_PROJECT_IDS.includes(projectId);
 }
 
 /** True iff `email` matches any `SANDBOX_ACCOUNT_PATTERNS` entry. */
@@ -60,6 +78,9 @@ export function isSandboxDemoCaller(args: { email: string | undefined | null }):
  */
 export const SANDBOX_ALLOWED_PROJECT_IDS: readonly string[] = [
   "mediexchange-staging",
+  // Local Functions emulator project (`--project demo-pharmapp`). Exact id,
+  // never a `demo-*` wildcard.
+  "demo-pharmapp",
 ];
 
 /**
@@ -74,32 +95,26 @@ export function resolveProjectId(): string | null {
   return raw;
 }
 
-/** True iff the runtime is a Cloud Functions emulator (local/CI). */
-export function isFunctionsEmulator(): boolean {
-  return process.env.FUNCTIONS_EMULATOR === "true";
-}
-
 /**
  * Refuses to activate any sandbox path unless the runtime matches an
  * explicit allowlist. Policy:
  *   - `SANDBOX_ENABLED` off  → nothing to guard, no-op.
- *   - emulator (FUNCTIONS_EMULATOR=true) → allowed (test env by definition).
  *   - project id ∈ `SANDBOX_ALLOWED_PROJECT_IDS` → allowed.
+ *   - `FUNCTIONS_EMULATOR` is ignored (it no longer allows anything).
  *   - project id absent or not in allowlist → THROW.
  * Callers should invoke this at module-load time so a misconfigured deploy
  * crashes fast instead of at request time.
  */
 export function assertSandboxAllowedForProject(): void {
-  if (!isSandboxEnabled()) return; // nothing to guard
-  if (isFunctionsEmulator()) return;
+  if (!isSandboxFlagSet()) return; // nothing to guard
   const projectId = resolveProjectId();
   if (projectId !== null && SANDBOX_ALLOWED_PROJECT_IDS.includes(projectId)) {
     return;
   }
   throw new Error(
     `SANDBOX_ENABLED=true refused on project '${projectId ?? "<unknown>"}'. ` +
-      `Sandbox is only permitted on: ${SANDBOX_ALLOWED_PROJECT_IDS.join(", ")} ` +
-      `or in the Functions emulator. Remove SANDBOX_ENABLED from the env, ` +
+      `Sandbox is only permitted on: ${SANDBOX_ALLOWED_PROJECT_IDS.join(", ")}. ` +
+      `Remove SANDBOX_ENABLED from the env, ` +
       `or add the project to SANDBOX_ALLOWED_PROJECT_IDS in a deliberate PR.`
   );
 }

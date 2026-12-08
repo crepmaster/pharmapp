@@ -63,7 +63,9 @@ jest.mock("crypto", () => {
 // ---------------------------------------------------------------------------
 
 import functionsTest from "firebase-functions-test";
-const testFns = functionsTest();
+// Sandbox paths require an allowed project id (contract L7); functionsTest()
+// would otherwise set GCLOUD_PROJECT to "not-a-project".
+const testFns = functionsTest({ projectId: "demo-pharmapp" });
 
 import { mtnMomoTopupIntent } from "../mtnMomoTopupIntent.js";
 

@@ -86,7 +86,7 @@ jest.mock("firebase-functions/logger", () => ({
   error: jest.fn(),
 }));
 
-process.env.FUNCTIONS_EMULATOR = "true";
+process.env.GCLOUD_PROJECT = "demo-pharmapp"; // allowed sandbox project (contract L7)
 
 import functionsTest from "firebase-functions-test";
 const testFns = functionsTest();
