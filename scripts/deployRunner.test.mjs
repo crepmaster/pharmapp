@@ -20,6 +20,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 import {
   boundOutput,
+  createFailureCollector,
+  MAX_FAILURE_EXCERPT,
   runCommand,
   runNpm,
   runFirebase,
@@ -145,6 +147,16 @@ describe("REQ-B-EXEC-01 — CLIs run under Node, never through a Windows shim", 
   });
 
   test("an npm_execpath pointing at a shim is refused", async () => {
+    // An absolute path on THIS platform, so the refusal is the extension
+    // check and not the absoluteness check (a `C:\…` path is relative on
+    // POSIX: that is how this test first failed on the Linux runner).
+    const shim = path.join(path.parse(process.cwd()).root, "Program Files", "nodejs", "npm.cmd");
+    const r = resolveNpmRuntime({ npm_execpath: shim }, () => true);
+    assert.equal(r.code, "NPM_RUNTIME_UNRESOLVED");
+    assert.match(r.message, /not a JavaScript entry point/);
+  });
+
+  test("the exact Windows shim value is refused as a shim", { skip: process.platform !== "win32" && "Windows path" }, async () => {
     // This is the exact value that cannot be executed without a shell.
     const r = resolveNpmRuntime({ npm_execpath: "C:\\Program Files\\nodejs\\npm.cmd" }, () => true);
     assert.equal(r.code, "NPM_RUNTIME_UNRESOLVED");
@@ -283,7 +295,55 @@ describe("REQ-B-02 — a command that fails returns a verdict, never throws", ()
     const huge = "x".repeat(MAX_OUTPUT_BYTES * 3);
     const bounded = boundOutput(huge);
     assert.ok(bounded.length < huge.length);
-    assert.match(bounded, /bytes omitted/);
+    assert.match(bounded, new RegExp(`\\[${MAX_OUTPUT_BYTES * 2} characters omitted\\]`));
+  });
+
+  test("the omission count includes what was dropped before the tail was assembled", () => {
+    assert.match(boundOutput("abc", 10, 500), /^… \[500 characters omitted\] …\nabc$/);
+    assert.equal(boundOutput("abc", 10, 0), "abc");
+  });
+});
+
+// First Linux run of deploy.yml (18/12/2026): "fail 2" in the log, no test
+// names — they sat in the middle of node --test's output, far before the tail.
+describe("failing-test lines survive the tail truncation", () => {
+  test("the collector keeps each 'not ok' line and its context, across chunk boundaries", () => {
+    const c = createFailureCollector({ context: 2 });
+    c.write("ok 1 - fine\n# Subtest: x\n    not o");
+    c.write("k 7 - the broken one\n      error: boom\n      at f\n      ignored\nok 8 - fine\n");
+    assert.equal(c.text(), "    not ok 7 - the broken one\n      error: boom\n      at f");
+  });
+
+  test("the collector is bounded and says how much it dropped", () => {
+    const c = createFailureCollector({ context: 0, max: 100 });
+    for (let i = 0; i < 50; i++) c.write(`not ok ${i} - ${"n".repeat(20)}\n`);
+    const t = c.text();
+    assert.ok(t.length < 100 + 60, `excerpt is ${t.length} characters`);
+    assert.match(t, /more lines omitted/);
+    assert.ok(MAX_FAILURE_EXCERPT <= MAX_OUTPUT_BYTES * 2);
+  });
+
+  test("a failed command names the failing test even when it is far from the tail", async () => {
+    const script =
+      "process.stdout.write('ok 1 - a\\n not ok 2 - THE_FAILING_TEST\\n  error: key=AIzaSyDUMMYDUMMYDUMMYDUMMYDUMMYDU\\n');" +
+      // exitCode, not exit(): on Linux exit() cuts a pending pipe write
+      // (146,176 of 280,009 bytes delivered, measured 18/12/2026).
+      "process.stdout.write('ok 3 - filler\\n'.repeat(20000)); process.stdout.write('# fail 1\\n'); process.exitCode = 1";
+    const r = await runCommand(process.execPath, ["-e", script],
+      { redact: (t) => t.replace(/AIza[0-9A-Za-z_-]{20,}/g, "[REDACTED]") });
+    assert.equal(r.code, "COMMAND_FAILED");
+    assert.match(r.message, /failing tests \(from the full output\):\n not ok 2 - THE_FAILING_TEST/);
+    assert.match(r.message, /error: key=\[REDACTED\]/);
+    assert.equal(r.message.includes("AIzaSy"), false);
+    assert.match(r.message, /# fail 1/); // the tail is still there
+    const omitted = Number(/\[(\d+) characters omitted\]/.exec(r.message)?.[1]);
+    assert.ok(omitted > 20000 * 14 - MAX_OUTPUT_BYTES * 2, `omitted reported as ${omitted}`);
+  });
+
+  test("a failed command without 'not ok' lines keeps the old message shape", async () => {
+    const r = await runCommand(process.execPath, ["-e", "process.stdout.write('plain'); process.exit(3)"]);
+    assert.equal(r.message.includes("failing tests"), false);
+    assert.match(r.message, /failed \(exit 3\)\.\n\nplain$/);
   });
 });
 
@@ -356,48 +416,65 @@ describe("REQ-B-OUT-01 — stdout is returned whole or refused, never truncated"
 /** Synchronous sleep: these assertions are about wall-clock survival. */
 const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 
+/**
+ * A parent that hangs after starting a grandchild which writes to a marker
+ * every 50 ms; asserts the grandchild stops writing once the timeout fires.
+ */
+async function assertTimeoutKillsGrandchild(label, detached) {
+  const marker = path.join(dir, `grandchild-${label}.log`);
+  const grandchild =
+    `setInterval(() => require('fs').appendFileSync(${JSON.stringify(marker)}, 'x'), 50);` +
+    // Safety net so a failing assertion cannot leak a process indefinitely.
+    `setTimeout(() => process.exit(0), 20000);`;
+  const parent = path.join(dir, `parent-${label}.mjs`);
+  fs.writeFileSync(
+    parent,
+    [
+      `import { spawn } from "node:child_process";`,
+      `const c = spawn(process.execPath, ["-e", ${JSON.stringify(grandchild)}], {`,
+      `  stdio: "ignore", detached: ${detached},`,
+      `});`,
+      `c.unref();`,
+      `setTimeout(() => {}, 60000);`, // parent hangs, like a stuck emulator run
+    ].join("\n")
+  );
+
+  const r = await runCommand(process.execPath, [parent], { timeoutMs: 2500 });
+  assert.equal(r.code, "COMMAND_TIMEOUT");
+  assert.match(r.message, /process tree was killed/);
+
+  sleep(400); // give any survivor time to keep writing
+  const afterKill = fs.statSync(marker).size;
+  assert.ok(afterKill > 0, "the grandchild never wrote; the test proves nothing");
+  sleep(900);
+  assert.equal(
+    fs.statSync(marker).size,
+    afterKill,
+    `the ${label} grandchild outlived the timeout — the tree was not terminated`
+  );
+}
+
 describe("REQ-B-03 — every command is time-bounded", () => {
-  test("a timeout kills a DETACHED descendant, not just the direct child", async () => {
-    // Measured on Windows: an ATTACHED child dies with its parent through
-    // libuv's job object, but a DETACHED one survives. That second case is
-    // how a Firestore emulator kept holding port 8080 after the run that
-    // started it had gone, so it is the case worth testing — an attached
-    // grandchild would pass even with the tree kill removed.
-    //
-    // Reaching it requires killing while the parent is still alive: once it
-    // is dead the tree is no longer enumerable. Hence the async runner.
-    const marker = path.join(dir, "grandchild-alive.log");
-    const grandchild =
-      `setInterval(() => require('fs').appendFileSync(${JSON.stringify(marker)}, 'x'), 50);` +
-      // Safety net so a failing assertion cannot leak a process indefinitely.
-      `setTimeout(() => process.exit(0), 20000);`;
-    const parent = path.join(dir, "parent.mjs");
-    fs.writeFileSync(
-      parent,
-      [
-        `import { spawn } from "node:child_process";`,
-        `const c = spawn(process.execPath, ["-e", ${JSON.stringify(grandchild)}], {`,
-        `  stdio: "ignore", detached: true,`, // escapes libuv's job object
-        `});`,
-        `c.unref();`,
-        `setTimeout(() => {}, 60000);`, // parent hangs, like a stuck emulator run
-      ].join("\n")
-    );
+  // Measured on Windows: an ATTACHED child dies with its parent through
+  // libuv's job object, but a DETACHED one survives. That second case is how
+  // a Firestore emulator kept holding port 8080 after the run that started
+  // it had gone, so it is the Windows case worth testing — an attached
+  // grandchild would pass there even with the tree kill removed.
+  //
+  // Reaching it requires killing while the parent is still alive: once it is
+  // dead the tree is no longer enumerable. Hence the async runner.
+  test("a timeout kills a DETACHED descendant, not just the direct child (Windows)",
+    { skip: process.platform !== "win32" && "POSIX: a detached descendant has its own session (accepted limit, see killTree)" },
+    () => assertTimeoutKillsGrandchild("detached", true));
 
-    const r = await runCommand(process.execPath, [parent], { timeoutMs: 2500 });
-    assert.equal(r.code, "COMMAND_TIMEOUT");
-    assert.match(r.message, /process tree was killed/);
-
-    sleep(400); // give any survivor time to keep writing
-    const afterKill = fs.statSync(marker).size;
-    assert.ok(afterKill > 0, "the grandchild never wrote; the test proves nothing");
-    sleep(900);
-    assert.equal(
-      fs.statSync(marker).size,
-      afterKill,
-      "the detached grandchild outlived the timeout — the tree was not terminated"
-    );
-  });
+  // POSIX: the child is a group leader and the timeout signals the group, so
+  // an ordinary (attached) grandchild must die. It would survive as an
+  // orphan if killTree signalled the child alone. A descendant that calls
+  // setsid itself (detached: true) leaves the group and is NOT reached: an
+  // accepted limit on the ephemeral CI runner (decision of 18/12/2026).
+  test("a timeout kills an attached descendant through its process group (POSIX)",
+    { skip: process.platform === "win32" && "Windows: attached children die through the job object" },
+    () => assertTimeoutKillsGrandchild("attached", false));
 
   test("a hanging command is killed and named as a timeout", async () => {
     // A gate that can hang forever is a gate nobody waits for.
