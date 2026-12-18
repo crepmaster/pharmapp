@@ -56,11 +56,60 @@ export const MAX_OUTPUT_BYTES = 4000;
  */
 export const MAX_STDOUT_BYTES = 16 * 1024 * 1024;
 
-/** Trims captured output to the tail, which is where failures explain themselves. */
-export function boundOutput(text, max = MAX_OUTPUT_BYTES) {
+/**
+ * Trims captured output to the tail, which is where most failures explain
+ * themselves. `alreadyDropped` counts what was discarded before `text` was
+ * assembled (the runner keeps only a tail in memory). The count is close to
+ * the real one, not exact: `alreadyDropped` is measured on raw output and the
+ * cut on redacted output, so a redaction shifts it by its length difference.
+ */
+export function boundOutput(text, max = MAX_OUTPUT_BYTES, alreadyDropped = 0) {
   const s = String(text ?? "");
-  if (s.length <= max) return s;
-  return `… [${s.length - max} bytes omitted] …\n` + s.slice(-max);
+  const cut = Math.max(0, s.length - max);
+  const omitted = cut + Math.max(0, alreadyDropped);
+  if (omitted === 0) return s;
+  return `… [${omitted} characters omitted] …\n` + s.slice(cut);
+}
+
+/** Maximum characters of failing-test lines surfaced ahead of the tail. */
+export const MAX_FAILURE_EXCERPT = 4000;
+
+/**
+ * Keeps, from a stream read chunk by chunk, every TAP `not ok` line and the
+ * few lines after it (location, error), within a fixed budget. A failing test
+ * reports in the MIDDLE of node --test's output and the closing summary does
+ * not repeat it, so the tail alone never names it (first Linux run of
+ * deploy.yml, 18/12/2026: "fail 2", no names).
+ */
+export function createFailureCollector({ context = 12, max = MAX_FAILURE_EXCERPT } = {}) {
+  if (!(max < 8192)) throw new RangeError("createFailureCollector: max must stay below the 8192-character line cap");
+  let rest = "";
+  let pending = 0;
+  let size = 0;
+  let dropped = 0;
+  const kept = [];
+  const line = (l) => {
+    const take = /^\s*not ok\b/.test(l) ? ((pending = context), true) : pending > 0 ? (pending--, true) : false;
+    if (!take) return;
+    if (size + l.length + 1 > max) { dropped++; return; }
+    kept.push(l);
+    size += l.length + 1;
+  };
+  return {
+    write(chunk) {
+      const parts = (rest + chunk).split(/\r?\n/);
+      // One endless line must not grow memory. A line cut here is at least
+      // 8192 characters, more than `max` (enforced below), so it is never
+      // kept half: a truncated secret cannot reach the excerpt.
+      rest = parts.pop().slice(-8192);
+      for (const l of parts) line(l);
+    },
+    text() {
+      if (rest) { line(rest); rest = ""; }
+      if (!kept.length) return "";
+      return kept.join("\n") + (dropped ? `\n… [${dropped} more lines omitted]` : "");
+    },
+  };
 }
 
 function refuse(code, message) {
@@ -189,6 +238,13 @@ export function killTree(pid, platform = process.platform, sync = spawnSync) {
     } else {
       // The child was made a group leader below, so the negative pid reaches
       // every descendant that has not deliberately started its own session.
+      // A descendant that calls setsid (spawn with detached: true) is NOT
+      // reached: accepted limit (André, 18/12/2026). It can make a run fail
+      // (e.g. firebase-tools spawns the emulator detached, which then keeps
+      // its port), and if it inherited the child's stdout/stderr it holds the
+      // pipes open, so runCommand's verdict waits for it, bounded only by the
+      // job's timeout-minutes. The CI runner is discarded after the job; a
+      // local preflight on Linux or macOS is not covered by that argument.
       process.kill(-pid, "SIGKILL");
     }
   } catch {
@@ -253,9 +309,20 @@ export function runCommand(
     const outChunks = [];
     let outBytes = 0;
     let outOverflow = false;
-    const keepTail = (s) => (s.length > CAP ? s.slice(-CAP) : s);
+    // Characters discarded from the display tails, so the omission count is
+    // the real one, and the failing-test lines, kept apart because they sit
+    // in the middle of the output (see createFailureCollector).
+    let tailDropped = 0;
+    const keepTail = (s) => {
+      if (s.length <= CAP) return s;
+      tailDropped += s.length - CAP;
+      return s.slice(-CAP);
+    };
+    const outFailures = createFailureCollector();
+    const errFailures = createFailureCollector();
     child.stdout.on("data", (d) => {
       outTail = keepTail(outTail + d);
+      outFailures.write(String(d));
       if (outOverflow) return;
       outBytes += d.length;
       if (outBytes > maxStdoutBytes) {
@@ -265,13 +332,28 @@ export function runCommand(
       }
       outChunks.push(d);
     });
-    child.stderr.on("data", (d) => (err = keepTail(err + d)));
+    child.stderr.on("data", (d) => {
+      err = keepTail(err + d);
+      errFailures.write(String(d));
+    });
 
     let timedOut = false;
     const timer = setTimeout(() => {
       timedOut = true;
       killTree(child.pid, platform); // while it is still alive — the point
     }, timeoutMs);
+
+    // Applied to the redacted text: a failing line may quote a secret.
+    const failureExcerpt = () => {
+      // One budget for both streams, so the message stays near
+      // MAX_FAILURE_EXCERPT + MAX_OUTPUT_BYTES whatever each stream printed.
+      let f = [outFailures.text(), errFailures.text()].filter(Boolean).join("\n");
+      if (f.length > MAX_FAILURE_EXCERPT) {
+        f = f.slice(0, f.lastIndexOf("\n", MAX_FAILURE_EXCERPT) + 1 || MAX_FAILURE_EXCERPT) +
+          "… [failing-test lines truncated]";
+      }
+      return f ? `failing tests (from the full output):\n${redact(f)}\n\n--- tail of the output ---\n` : "";
+    };
 
     const settle = (verdict) => {
       clearTimeout(timer);
@@ -283,7 +365,7 @@ export function runCommand(
     );
 
     child.on("close", (status) => {
-      const captured = boundOutput(redact(outTail + err));
+      const captured = boundOutput(redact(outTail + err), MAX_OUTPUT_BYTES, tailDropped);
       if (timedOut) {
         return settle({
           ok: false,
@@ -299,7 +381,7 @@ export function runCommand(
           code: "COMMAND_FAILED",
           command: shown,
           timedOut: false,
-          message: `\`${shown}\` failed (exit ${status}).\n\n${captured}`,
+          message: `\`${shown}\` failed (exit ${status}).\n\n${failureExcerpt()}${captured}`,
         });
       }
       if (outOverflow) {
