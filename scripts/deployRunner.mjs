@@ -59,8 +59,9 @@ export const MAX_STDOUT_BYTES = 16 * 1024 * 1024;
 /**
  * Trims captured output to the tail, which is where most failures explain
  * themselves. `alreadyDropped` counts what was discarded before `text` was
- * assembled (the runner keeps only a tail in memory), so the omission count
- * shown is the real one.
+ * assembled (the runner keeps only a tail in memory). The count is close to
+ * the real one, not exact: `alreadyDropped` is measured on raw output and the
+ * cut on redacted output, so a redaction shifts it by its length difference.
  */
 export function boundOutput(text, max = MAX_OUTPUT_BYTES, alreadyDropped = 0) {
   const s = String(text ?? "");
@@ -81,6 +82,7 @@ export const MAX_FAILURE_EXCERPT = 4000;
  * deploy.yml, 18/12/2026: "fail 2", no names).
  */
 export function createFailureCollector({ context = 12, max = MAX_FAILURE_EXCERPT } = {}) {
+  if (!(max < 8192)) throw new RangeError("createFailureCollector: max must stay below the 8192-character line cap");
   let rest = "";
   let pending = 0;
   let size = 0;
@@ -96,7 +98,10 @@ export function createFailureCollector({ context = 12, max = MAX_FAILURE_EXCERPT
   return {
     write(chunk) {
       const parts = (rest + chunk).split(/\r?\n/);
-      rest = parts.pop().slice(-8192); // one endless line must not grow memory
+      // One endless line must not grow memory. A line cut here is at least
+      // 8192 characters, more than `max` (enforced below), so it is never
+      // kept half: a truncated secret cannot reach the excerpt.
+      rest = parts.pop().slice(-8192);
       for (const l of parts) line(l);
     },
     text() {
@@ -234,8 +239,12 @@ export function killTree(pid, platform = process.platform, sync = spawnSync) {
       // The child was made a group leader below, so the negative pid reaches
       // every descendant that has not deliberately started its own session.
       // A descendant that calls setsid (spawn with detached: true) is NOT
-      // reached: accepted limit (18/12/2026), the CI runner is destroyed at
-      // the end of the job and a survivor can only make a run fail.
+      // reached: accepted limit (André, 18/12/2026). It can make a run fail
+      // (e.g. firebase-tools spawns the emulator detached, which then keeps
+      // its port), and if it inherited the child's stdout/stderr it holds the
+      // pipes open, so runCommand's verdict waits for it, bounded only by the
+      // job's timeout-minutes. The CI runner is discarded after the job; a
+      // local preflight on Linux or macOS is not covered by that argument.
       process.kill(-pid, "SIGKILL");
     }
   } catch {
@@ -336,7 +345,13 @@ export function runCommand(
 
     // Applied to the redacted text: a failing line may quote a secret.
     const failureExcerpt = () => {
-      const f = [outFailures.text(), errFailures.text()].filter(Boolean).join("\n");
+      // One budget for both streams, so the message stays near
+      // MAX_FAILURE_EXCERPT + MAX_OUTPUT_BYTES whatever each stream printed.
+      let f = [outFailures.text(), errFailures.text()].filter(Boolean).join("\n");
+      if (f.length > MAX_FAILURE_EXCERPT) {
+        f = f.slice(0, f.lastIndexOf("\n", MAX_FAILURE_EXCERPT) + 1 || MAX_FAILURE_EXCERPT) +
+          "… [failing-test lines truncated]";
+      }
       return f ? `failing tests (from the full output):\n${redact(f)}\n\n--- tail of the output ---\n` : "";
     };
 

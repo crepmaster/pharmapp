@@ -320,7 +320,22 @@ describe("failing-test lines survive the tail truncation", () => {
     const t = c.text();
     assert.ok(t.length < 100 + 60, `excerpt is ${t.length} characters`);
     assert.match(t, /more lines omitted/);
-    assert.ok(MAX_FAILURE_EXCERPT <= MAX_OUTPUT_BYTES * 2);
+  });
+
+  test("the collector refuses a budget that would let a cut line through", () => {
+    assert.throws(() => createFailureCollector({ max: 8192 }), RangeError);
+  });
+
+  test("the whole failure message stays bounded when both streams are full of 'not ok'", async () => {
+    const line = "'not ok ' + i + ' - ' + 'n'.repeat(50) + '\\n'";
+    const script =
+      `for (let i = 0; i < 400; i++) { process.stdout.write(${line}); process.stderr.write(${line}); }` +
+      "process.stdout.write('z'.repeat(50000)); process.exitCode = 1";
+    const r = await runCommand(process.execPath, ["-e", script]);
+    assert.equal(r.code, "COMMAND_FAILED");
+    assert.match(r.message, /failing-test lines truncated/);
+    const bound = MAX_FAILURE_EXCERPT + MAX_OUTPUT_BYTES + 500;
+    assert.ok(r.message.length < bound, `message is ${r.message.length} characters, bound ${bound}`);
   });
 
   test("a failed command names the failing test even when it is far from the tail", async () => {
