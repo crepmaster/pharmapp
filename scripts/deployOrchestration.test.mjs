@@ -18,7 +18,8 @@ import { createHash } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { runDeploy, DeployRefusal, MUTATING_FIREBASE_COMMANDS } from "./deploy.mjs";
+import { runDeploy, DeployRefusal, MUTATING_FIREBASE_COMMANDS, flutterRuntime } from "./deploy.mjs";
+import { execFileSync } from "node:child_process";
 import { DEPLOY_WORKFLOW_REF, PROFILES } from "./deployProfiles.mjs";
 import { world as recetteWorld, io as recetteIo } from "./deployRecette.sim.mjs";
 
@@ -801,4 +802,50 @@ describe("L5 — recette phase wiring and the receipt contract reads", () => {
     assert.equal((await deployRefusal(h, "contract")).code, "SALE_RECETTE_INCOMPLETE");
     assert.equal(h.mutations.length, before + 0);
   });
+});
+
+// First CI expand (run 50415782759, 19/12/2026): TOOL_MISSING on a working
+// Flutter SDK. The official linux 3.35.3 archive ships the workspace config
+// at <root>/.dart_tool/package_config.json, not under packages/flutter_tools.
+describe("flutterRuntime — the official release archive layout is accepted", () => {
+  const root = path.resolve("/opt/flutter");
+  const p = (...xs) => path.join(root, ...xs);
+  const dartLinux = p("bin", "cache", "dart-sdk", "bin", "dart");
+  const snapshot = p("bin", "cache", "flutter_tools.snapshot");
+  const launcherPackages = p("packages", "flutter_tools", ".dart_tool", "package_config.json");
+  const existsIn = (files) => (x) => files.includes(x);
+
+  test("dart + snapshot + root .dart_tool only (linux archive) → accepted, launcher's --packages path kept", () => {
+    const r = flutterRuntime({ FLUTTER_ROOT: root }, "linux",
+      existsIn([dartLinux, snapshot, p(".dart_tool", "package_config.json")]));
+    assert.deepEqual(r, { root, dart: dartLinux, snapshot, packages: launcherPackages });
+  });
+
+  test("a missing Dart or a missing snapshot is still refused", () => {
+    assert.equal(flutterRuntime({ FLUTTER_ROOT: root }, "linux", existsIn([snapshot, launcherPackages])), null);
+    assert.equal(flutterRuntime({ FLUTTER_ROOT: root }, "linux", existsIn([dartLinux, launcherPackages])), null);
+  });
+
+  test("FLUTTER_ROOT unset or relative is refused", () => {
+    assert.equal(flutterRuntime({}, "linux", () => true), null);
+    assert.equal(flutterRuntime({ FLUTTER_ROOT: "flutter" }, "linux", () => true), null);
+  });
+
+  test("Windows looks for dart.exe", () => {
+    const dartExe = p("bin", "cache", "dart-sdk", "bin", "dart.exe");
+    assert.equal(flutterRuntime({ FLUTTER_ROOT: root }, "win32", existsIn([dartLinux, snapshot])), null);
+    assert.equal(flutterRuntime({ FLUTTER_ROOT: root }, "win32", existsIn([dartExe, snapshot]))?.dart, dartExe);
+  });
+
+  // Real SDK when one is installed (the CI build stage of expand sets
+  // FLUTTER_ROOT): the tool runs the way runDeploy runs it, with a
+  // --packages file that does not exist.
+  const real = flutterRuntime(process.env);
+  test("the real SDK runs from its snapshot with a non-existent --packages file",
+    { skip: !real && "no FLUTTER_ROOT with dart and the tool snapshot" }, () => {
+      const out = execFileSync(real.dart,
+        [`--packages=${path.join(real.root, "no-such-dir", "package_config.json")}`, real.snapshot, "--version"],
+        { env: { ...process.env, FLUTTER_ROOT: real.root }, encoding: "utf8", timeout: 120_000, stdio: ["ignore", "pipe", "pipe"] });
+      assert.match(out, /Flutter \d+\.\d+\.\d+/);
+    });
 });

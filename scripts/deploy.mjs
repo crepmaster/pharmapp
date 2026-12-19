@@ -798,13 +798,25 @@ export async function runDeploy({ argv, deps }) {
 // Real dependencies
 // ---------------------------------------------------------------------------
 
-function flutterRuntime(env) {
+/**
+ * The Flutter tool, run the way `bin/flutter` (bin/internal/shared.sh) runs
+ * it: the SDK's own Dart on the cached tool snapshot, with
+ * `--packages=<root>/packages/flutter_tools/.dart_tool/package_config.json`.
+ *
+ * Only Dart and the snapshot are required. The official release archives
+ * (checked for linux 3.35.3, 19/12/2026) ship the workspace config at
+ * `<root>/.dart_tool/` and NOT at that path; the official launcher passes it
+ * anyway and the snapshot runs (verified: `--version` exits 0 with a
+ * non-existent --packages file). Requiring it refused a working SDK on the
+ * first CI expand (run 50415782759, TOOL_MISSING).
+ */
+export function flutterRuntime(env, platform = process.platform, exists = fs.existsSync) {
   const root = env.FLUTTER_ROOT;
   if (!root || !path.isAbsolute(root)) return null;
-  const dart = path.join(root, "bin", "cache", "dart-sdk", "bin", process.platform === "win32" ? "dart.exe" : "dart");
+  const dart = path.join(root, "bin", "cache", "dart-sdk", "bin", platform === "win32" ? "dart.exe" : "dart");
   const snapshot = path.join(root, "bin", "cache", "flutter_tools.snapshot");
   const packages = path.join(root, "packages", "flutter_tools", ".dart_tool", "package_config.json");
-  return [dart, snapshot, packages].every(fs.existsSync) ? { root, dart, snapshot, packages } : null;
+  return [dart, snapshot].every((p) => exists(p)) ? { root, dart, snapshot, packages } : null;
 }
 
 export function hashDirectory(dir) {
