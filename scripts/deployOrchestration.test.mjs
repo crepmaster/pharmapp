@@ -18,7 +18,8 @@ import { createHash } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { runDeploy, DeployRefusal, MUTATING_FIREBASE_COMMANDS } from "./deploy.mjs";
+import os from "node:os";
+import { runDeploy, DeployRefusal, MUTATING_FIREBASE_COMMANDS, flutterRuntime, flutterToolArgs, realDeps } from "./deploy.mjs";
 import { DEPLOY_WORKFLOW_REF, PROFILES } from "./deployProfiles.mjs";
 import { world as recetteWorld, io as recetteIo } from "./deployRecette.sim.mjs";
 
@@ -801,4 +802,70 @@ describe("L5 — recette phase wiring and the receipt contract reads", () => {
     assert.equal((await deployRefusal(h, "contract")).code, "SALE_RECETTE_INCOMPLETE");
     assert.equal(h.mutations.length, before + 0);
   });
+});
+
+// First CI expand (run 50415782759, 19/12/2026): TOOL_MISSING on a working
+// Flutter SDK. The official linux 3.35.3 archive ships the workspace config
+// at <root>/.dart_tool/package_config.json, not under packages/flutter_tools.
+describe("flutterRuntime — the official release archive layout is accepted", () => {
+  const root = path.resolve("/opt/flutter");
+  const p = (...xs) => path.join(root, ...xs);
+  const dartLinux = p("bin", "cache", "dart-sdk", "bin", "dart");
+  const snapshot = p("bin", "cache", "flutter_tools.snapshot");
+  const launcherPackages = p("packages", "flutter_tools", ".dart_tool", "package_config.json");
+  const existsIn = (files) => (x) => files.includes(x);
+
+  test("dart + snapshot + root .dart_tool only (linux archive) → accepted, launcher's --packages path kept", () => {
+    const r = flutterRuntime({ FLUTTER_ROOT: root }, "linux",
+      existsIn([dartLinux, snapshot, p(".dart_tool", "package_config.json")]));
+    assert.deepEqual(r, { root, dart: dartLinux, snapshot, packages: launcherPackages });
+  });
+
+  test("a missing Dart or a missing snapshot is still refused", () => {
+    assert.equal(flutterRuntime({ FLUTTER_ROOT: root }, "linux", existsIn([snapshot, launcherPackages])), null);
+    assert.equal(flutterRuntime({ FLUTTER_ROOT: root }, "linux", existsIn([dartLinux, launcherPackages])), null);
+  });
+
+  test("FLUTTER_ROOT unset or relative is refused", () => {
+    assert.equal(flutterRuntime({}, "linux", () => true), null);
+    assert.equal(flutterRuntime({ FLUTTER_ROOT: "flutter" }, "linux", () => true), null);
+  });
+
+  test("the tool is launched in the launcher's order: --packages, snapshot, then the command", () => {
+    // Order matters and a smoke test cannot see it: the tool also accepts a
+    // global --packages flag, so a swapped order still answers --version.
+    assert.deepEqual(flutterToolArgs({ packages: "/p/pc.json", snapshot: "/s/t.snapshot" }, ["build", "web"]),
+      ["--packages=/p/pc.json", "/s/t.snapshot", "build", "web"]);
+  });
+
+  test("Windows looks for dart.exe", () => {
+    const dartExe = p("bin", "cache", "dart-sdk", "bin", "dart.exe");
+    assert.equal(flutterRuntime({ FLUTTER_ROOT: root }, "win32", existsIn([dartLinux, snapshot])), null);
+    assert.equal(flutterRuntime({ FLUTTER_ROOT: root }, "win32", existsIn([dartExe, snapshot]))?.dart, dartExe);
+  });
+
+  // Real SDK when one is installed (the CI build stage of expand sets
+  // FLUTTER_ROOT): the tool is launched through realDeps().flutter.run, the
+  // very function runDeploy uses for pub get and build web, with a
+  // --packages file that does not exist — the state of a fresh archive
+  // before the first pub get creates it.
+  const real = flutterRuntime(process.env);
+  test("the real SDK runs through realDeps().flutter.run with a non-existent --packages file",
+    { skip: !real && "no FLUTTER_ROOT with dart and the tool snapshot" }, async () => {
+      const homes = () => new Set(fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith("pharmapp-firebase-home-")));
+      const before = homes();
+      const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "pharmapp-flutter-run-"));
+      try {
+        const deps = realDeps({ env: { ...process.env, FLUTTER_ROOT: real.root } });
+        const absent = path.join(real.root, "no-such-dir", "package_config.json");
+        assert.equal(fs.existsSync(absent), false);
+        const r = await deps.flutter.run({ ...real, packages: absent }, ["--version"], { cwd, timeoutMs: 120_000 });
+        assert.equal(r.ok, true, r.message);
+        assert.match(r.stdout, /Flutter \d+\.\d+\.\d+/);
+      } finally {
+        fs.rmSync(cwd, { recursive: true, force: true });
+        // realDeps makes an empty Firebase config home; remove the one it made.
+        for (const n of homes()) if (!before.has(n)) fs.rmSync(path.join(os.tmpdir(), n), { recursive: true, force: true });
+      }
+    });
 });

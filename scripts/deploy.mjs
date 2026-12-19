@@ -798,13 +798,32 @@ export async function runDeploy({ argv, deps }) {
 // Real dependencies
 // ---------------------------------------------------------------------------
 
-function flutterRuntime(env) {
+/**
+ * The Flutter tool, run the way `bin/flutter` (bin/internal/shared.sh) runs
+ * it: the SDK's own Dart on the cached tool snapshot, with
+ * `--packages=<root>/packages/flutter_tools/.dart_tool/package_config.json`.
+ *
+ * Only Dart and the snapshot are required. The official release archives
+ * (checked for linux 3.35.3, 19/12/2026) ship the workspace config at
+ * `<root>/.dart_tool/` and NOT at that path, and `flutter --version` does
+ * not create it: the tool's own PubDependencies artefact does, on the first
+ * `pub get`. Until then the launcher passes a path that does not exist, and
+ * a snapshot start does not read it (`--version` and a first `pub get`
+ * verified). Requiring it refused a working SDK on the first CI expand
+ * (run 50415782759, TOOL_MISSING).
+ */
+export function flutterRuntime(env, platform = process.platform, exists = fs.existsSync) {
   const root = env.FLUTTER_ROOT;
   if (!root || !path.isAbsolute(root)) return null;
-  const dart = path.join(root, "bin", "cache", "dart-sdk", "bin", process.platform === "win32" ? "dart.exe" : "dart");
+  const dart = path.join(root, "bin", "cache", "dart-sdk", "bin", platform === "win32" ? "dart.exe" : "dart");
   const snapshot = path.join(root, "bin", "cache", "flutter_tools.snapshot");
   const packages = path.join(root, "packages", "flutter_tools", ".dart_tool", "package_config.json");
-  return [dart, snapshot, packages].every(fs.existsSync) ? { root, dart, snapshot, packages } : null;
+  return [dart, snapshot].every((p) => exists(p)) ? { root, dart, snapshot, packages } : null;
+}
+
+/** Arguments for the SDK's Dart, in the launcher's order (bin/internal/shared.sh). */
+export function flutterToolArgs(runtime, args) {
+  return [`--packages=${runtime.packages}`, runtime.snapshot, ...args];
 }
 
 export function hashDirectory(dir) {
@@ -900,7 +919,7 @@ export function realDeps({ root = ROOT, env = process.env } = {}) {
     flutter: {
       runtime: () => flutterRuntime(env),
       run: (runtime, args, { cwd, timeoutMs }) => runCommand(runtime.dart,
-        [`--packages=${runtime.packages}`, runtime.snapshot, ...args],
+        flutterToolArgs(runtime, args),
         { cwd, env: { ...env, FLUTTER_ROOT: runtime.root }, timeoutMs, redact: redactSecrets }),
     },
     hash: {
