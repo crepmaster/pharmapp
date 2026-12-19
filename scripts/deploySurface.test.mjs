@@ -72,28 +72,54 @@ function walk(root, keep) {
 }
 
 /**
- * The frozen step-3 contract quotes the L9 forms (`npx firebase-tools deploy`,
+ * The step-3 contract quotes the L9 forms (`npx firebase-tools deploy`,
  * `node …firebase.js deploy`) in order to forbid them, as the test files do.
- * It cannot change without a new freeze by André. Narrow exemption: ONLY
- * these two L9 patterns, ONLY in this file; every other pattern still applies
- * to it.
+ * Governance requires a new freeze by André for any change to the contract
+ * (its Statut line); this suite does not enforce that, it only pins the lines
+ * that quote an L9 form. Narrow exemption: ONLY these two L9 patterns, ONLY in
+ * this file (exact path), ONLY on lines equal to a pinned quote below; every
+ * other pattern applies to the whole contract, and the two L9 patterns apply to
+ * the rest of it. A duplicate of a pinned line is blanked too, but the
+ * occurrence pin (test "the frozen contract's L9 exemption…") refuses it.
  */
 const L9_PATTERNS = new Set([DEPLOY_PATTERNS[1], DEPLOY_PATTERNS[2]]);
 const SPEC_QUOTING_L9 = path.join(REPO, "docs", "release", "CONTRACT_STEP3_DEPLOY_GHA.md");
-/** Lines of the frozen v3.2 contract (after `normalise`) that quote an L9 form. */
-const L9_CONTRACT_QUOTE_LINES = [111];
+/**
+ * The lines of the contract (after `normalise`) that quote an L9 form, pinned
+ * by their exact TEXT, in order — not by their line numbers. A number pin broke
+ * the build on every amendment written above the quote (the D13 row moved it
+ * from 111 to 112, text unchanged), and it accepted the quote line edited in
+ * place to carry a real command, since the number stayed the same.
+ */
+const L9_CONTRACT_QUOTES = [
+  "- **L9 — Surface** : `deploySurface.test.mjs` étendu à `.github/workflows/` et `scripts/` ; motifs élargis (`npx firebase-tools deploy`, `node …firebase.js deploy`, `functions:delete`) ; le test « invocation plantée visant la production » est **réécrit** : seule `scripts/deploy.mjs` peut cibler `mediexchange`, via le profil.",
+];
 
-const offendersIn = (files) => {
-  const bad = [];
-  for (const f of files) {
-    const text = normalise(fs.readFileSync(f, "utf8"));
-    for (const rx of DEPLOY_PATTERNS) {
-      if (f === SPEC_QUOTING_L9 && L9_PATTERNS.has(rx)) continue;
-      if (rx.test(text)) bad.push(`${path.relative(REPO, f)} :: ${rx}`);
-    }
-  }
-  return bad;
+/** Every line of an already-normalised text that quotes an L9 form, in order. */
+const l9QuotingLines = (text) =>
+  text.split(/\r?\n/).filter((line) => [...L9_PATTERNS].some((rx) => rx.test(line)));
+
+/**
+ * The text with every pinned quote line blanked, so the L9 patterns still run
+ * on the rest. Blanking (not skipping) matters: `\s+` in the L9 patterns spans
+ * newlines, and Markdown renders a code span broken over two lines as one
+ * copyable command, so an L9 form split across lines anywhere else in the
+ * contract must still be an offender. An edited quote no longer equals its pin
+ * and is not blanked: if it still carries an L9 form the guard itself catches
+ * it; if the edit dropped the L9 forms, the occurrence pin catches it.
+ */
+const withoutL9Quotes = (text) =>
+  text.split(/\r?\n/).map((line) => (L9_CONTRACT_QUOTES.includes(line) ? "" : line)).join("\n");
+
+/** The direct-deploy patterns an already-normalised document text carries. */
+const offendersInText = (f, text) => {
+  const l9Scope = f === SPEC_QUOTING_L9 ? withoutL9Quotes(text) : text;
+  return DEPLOY_PATTERNS
+    .filter((rx) => rx.test(L9_PATTERNS.has(rx) ? l9Scope : text))
+    .map((rx) => `${path.relative(REPO, f)} :: ${rx}`);
 };
+
+const offendersIn = (files) => files.flatMap((f) => offendersInText(f, normalise(fs.readFileSync(f, "utf8"))));
 
 // ---------------------------------------------------------------------------
 
@@ -214,21 +240,70 @@ describe("REQ-DEP-SURFACE-01 — no active document carries a direct deployment"
     // Narrow: the two exempted patterns are exactly the npx / node forms.
     assert.ok([...L9_PATTERNS].every((rx) => /firebase-tools|node/.test(rx.source)));
     // Narrow by OCCURRENCE, not only by pattern (architect review MINEUR 5):
-    // the exemption covers the quotes the frozen v3.2 contract carries, and
-    // no more. A line added to the contract that quotes an L9 form (e.g. a
-    // real `npx firebase-tools deploy … --project=<prod>`) changes this count.
-    const quoting = text.split("\n").map((line, i) => [i + 1, line])
-      .filter(([, line]) => [...L9_PATTERNS].some((rx) => rx.test(line)))
-      .map(([n]) => n);
-    assert.deepEqual(quoting, L9_CONTRACT_QUOTE_LINES, "the contract's L9 quotes changed: re-freeze or drop the exemption");
-    // Every other pattern still applies to the contract.
-    const copy = path.join(REPO, "docs", "release", "_contract_probe_tmp.md");
-    fs.writeFileSync(copy, "firebase deploy --only functions\n");
-    try {
-      assert.ok(offendersIn([copy]).length > 0);
-    } finally {
-      fs.rmSync(copy, { force: true });
-    }
+    // the exemption covers the quote lines pinned in L9_CONTRACT_QUOTES, and
+    // no more. A one-line L9 quote added to the contract (e.g. a real
+    // `npx firebase-tools deploy … --project=<prod>`), a removed one, or a
+    // quote line edited in place, changes this list.
+    assert.deepEqual(
+      l9QuotingLines(text),
+      L9_CONTRACT_QUOTES,
+      "the contract's L9 quotes changed: re-freeze (update L9_CONTRACT_QUOTES) or drop the exemption"
+    );
+    // The guard itself finds nothing in the real contract: no false positive
+    // from blanking the pinned lines.
+    assert.deepEqual(offendersIn([SPEC_QUOTING_L9]), []);
+  });
+
+  test("planted: the L9 pin follows the quote's text, not its position", () => {
+    const text = normalise(fs.readFileSync(SPEC_QUOTING_L9, "utf8"));
+    assert.equal(L9_CONTRACT_QUOTES.length, 1, "this test plants around exactly one frozen quote");
+    const [quote] = L9_CONTRACT_QUOTES;
+    assert.ok(text.includes(quote), "the pinned quote is not in the contract");
+    // An amendment above the quote (a new decision row) moves it down: still
+    // the frozen quote, still accepted.
+    const amended = "| D99 | planted amendment |\n| D98 | another |\n" + text;
+    assert.deepEqual(l9QuotingLines(amended), L9_CONTRACT_QUOTES);
+    // The quote edited in place to carry a real command: refused.
+    const editedLine = `${quote} \`npx firebase-tools deploy --only functions\``;
+    assert.deepEqual(l9QuotingLines(text.replace(quote, editedLine)), [editedLine]);
+    // A second line quoting an L9 form, even far below: refused.
+    const addedLine = "`node node_modules/firebase-tools/lib/bin/firebase.js deploy`";
+    assert.deepEqual(l9QuotingLines(`${text}\n${addedLine}\n`), [quote, addedLine]);
+    // The same kind of command split by a line continuation: refused too.
+    const split = normalise(`${text}\nnpx firebase-tools \\\n  deploy --only functions\n`);
+    assert.deepEqual(l9QuotingLines(split), [quote, "npx firebase-tools  deploy --only functions"]);
+    // The quote removed: refused (the exemption would then be vacuous).
+    assert.deepEqual(l9QuotingLines(text.replace(quote, "- **L9** : removed")), []);
+  });
+
+  test("planted: the contract exemption is its pinned lines, the two L9 patterns, that file only", () => {
+    const text = normalise(fs.readFileSync(SPEC_QUOTING_L9, "utf8"));
+    const [quote] = L9_CONTRACT_QUOTES;
+    const flag = (f, i) => `${path.relative(REPO, f)} :: ${DEPLOY_PATTERNS[i]}`;
+    // The real contract, pinned quote included: clean.
+    assert.deepEqual(offendersInText(SPEC_QUOTING_L9, text), []);
+    // An L9 form broken over two lines with no continuation: Markdown renders
+    // a code span broken this way as ONE copyable command (review F1).
+    const npxSplit = `${text}\nPour livrer : \`npx firebase-tools\ndeploy --only functions --project=demo-x\`.\n`;
+    assert.deepEqual(offendersInText(SPEC_QUOTING_L9, npxSplit), [flag(SPEC_QUOTING_L9, 1)]);
+    const nodeSplit = `${text}\n\`node node_modules/firebase-tools/lib/bin/firebase.js\n--project=demo-x deploy --only hosting\`\n`;
+    assert.deepEqual(offendersInText(SPEC_QUOTING_L9, nodeSplit), [flag(SPEC_QUOTING_L9, 2)]);
+    // The quote edited in place: no longer equal to its pin, so the guard
+    // itself flags both L9 forms the line quotes.
+    const edited = text.replace(quote, `${quote} \`npx firebase-tools deploy --only functions\``);
+    assert.deepEqual(offendersInText(SPEC_QUOTING_L9, edited), [flag(SPEC_QUOTING_L9, 1), flag(SPEC_QUOTING_L9, 2)]);
+    // Only the two L9 patterns are exempted: any other form in the contract is
+    // an offender (review F2, mutant exempting the contract from everything).
+    assert.deepEqual(offendersInText(SPEC_QUOTING_L9, `${text}\nfirebase deploy --only functions\n`), [flag(SPEC_QUOTING_L9, 0)]);
+    // Only that file: the very same quote in any other document is an
+    // offender (review F2, mutant exempting the L9 patterns everywhere).
+    const other = path.join(REPO, "docs", "release", "_other_doc_never_written.md");
+    assert.deepEqual(offendersInText(other, quote), [flag(other, 1), flag(other, 2)]);
+    // Exact path, not file name: a copy of the contract in another folder is
+    // not exempt (round-2 review MN-1, mutant comparing basenames).
+    const sameName = path.join(REPO, "docs", path.basename(SPEC_QUOTING_L9));
+    assert.notEqual(sameName, SPEC_QUOTING_L9);
+    assert.deepEqual(offendersInText(sameName, quote), [flag(sameName, 1), flag(sameName, 2)]);
   });
 
   test("the archive is exempt and still holds the history", () => {
