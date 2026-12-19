@@ -18,8 +18,8 @@ import { createHash } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { runDeploy, DeployRefusal, MUTATING_FIREBASE_COMMANDS, flutterRuntime } from "./deploy.mjs";
-import { execFileSync } from "node:child_process";
+import os from "node:os";
+import { runDeploy, DeployRefusal, MUTATING_FIREBASE_COMMANDS, flutterRuntime, flutterToolArgs, realDeps } from "./deploy.mjs";
 import { DEPLOY_WORKFLOW_REF, PROFILES } from "./deployProfiles.mjs";
 import { world as recetteWorld, io as recetteIo } from "./deployRecette.sim.mjs";
 
@@ -831,6 +831,13 @@ describe("flutterRuntime — the official release archive layout is accepted", (
     assert.equal(flutterRuntime({ FLUTTER_ROOT: "flutter" }, "linux", () => true), null);
   });
 
+  test("the tool is launched in the launcher's order: --packages, snapshot, then the command", () => {
+    // Order matters and a smoke test cannot see it: the tool also accepts a
+    // global --packages flag, so a swapped order still answers --version.
+    assert.deepEqual(flutterToolArgs({ packages: "/p/pc.json", snapshot: "/s/t.snapshot" }, ["build", "web"]),
+      ["--packages=/p/pc.json", "/s/t.snapshot", "build", "web"]);
+  });
+
   test("Windows looks for dart.exe", () => {
     const dartExe = p("bin", "cache", "dart-sdk", "bin", "dart.exe");
     assert.equal(flutterRuntime({ FLUTTER_ROOT: root }, "win32", existsIn([dartLinux, snapshot])), null);
@@ -838,14 +845,27 @@ describe("flutterRuntime — the official release archive layout is accepted", (
   });
 
   // Real SDK when one is installed (the CI build stage of expand sets
-  // FLUTTER_ROOT): the tool runs the way runDeploy runs it, with a
-  // --packages file that does not exist.
+  // FLUTTER_ROOT): the tool is launched through realDeps().flutter.run, the
+  // very function runDeploy uses for pub get and build web, with a
+  // --packages file that does not exist — the state of a fresh archive
+  // before the first pub get creates it.
   const real = flutterRuntime(process.env);
-  test("the real SDK runs from its snapshot with a non-existent --packages file",
-    { skip: !real && "no FLUTTER_ROOT with dart and the tool snapshot" }, () => {
-      const out = execFileSync(real.dart,
-        [`--packages=${path.join(real.root, "no-such-dir", "package_config.json")}`, real.snapshot, "--version"],
-        { env: { ...process.env, FLUTTER_ROOT: real.root }, encoding: "utf8", timeout: 120_000, stdio: ["ignore", "pipe", "pipe"] });
-      assert.match(out, /Flutter \d+\.\d+\.\d+/);
+  test("the real SDK runs through realDeps().flutter.run with a non-existent --packages file",
+    { skip: !real && "no FLUTTER_ROOT with dart and the tool snapshot" }, async () => {
+      const homes = () => new Set(fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith("pharmapp-firebase-home-")));
+      const before = homes();
+      const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "pharmapp-flutter-run-"));
+      try {
+        const deps = realDeps({ env: { ...process.env, FLUTTER_ROOT: real.root } });
+        const absent = path.join(real.root, "no-such-dir", "package_config.json");
+        assert.equal(fs.existsSync(absent), false);
+        const r = await deps.flutter.run({ ...real, packages: absent }, ["--version"], { cwd, timeoutMs: 120_000 });
+        assert.equal(r.ok, true, r.message);
+        assert.match(r.stdout, /Flutter \d+\.\d+\.\d+/);
+      } finally {
+        fs.rmSync(cwd, { recursive: true, force: true });
+        // realDeps makes an empty Firebase config home; remove the one it made.
+        for (const n of homes()) if (!before.has(n)) fs.rmSync(path.join(os.tmpdir(), n), { recursive: true, force: true });
+      }
     });
 });
