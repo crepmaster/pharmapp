@@ -29,10 +29,15 @@ export const DEPLOY_WORKFLOW_REF = "crepmaster/pharmapp/.github/workflows/deploy
  * only this exact line shape: keep it on one line, double-quoted, 40
  * lowercase hex characters. Raise it after every fix to a deployment guard.
  *
- * bcb5e7da = merge commit of PR #11 (08/12/2026), the first commit of `main`
- * carrying the step-3 deployer (L1-L9).
+ * History of the floor:
+ *   bcb5e7da = merge commit of PR #11 (08/12/2026), the first commit of
+ *     `main` carrying the step-3 deployer (L1-L9);
+ *   55db22a4 = merge commit of PR #18 (20/12/2026), the first commit of
+ *     `main` whose recette refuses before any business write
+ *     (REQ-3-RECETTE-04, contract v3.4). An older SHA would still reseed the
+ *     fixture accounts before refusing.
  */
-export const MIN_DEPLOYER_SHA = "bcb5e7da356b09e12a2b4e933582c0a66c4c8dc7";
+export const MIN_DEPLOYER_SHA = "55db22a4b041042fa251a8001d4a114205395c04";
 
 /** Keys a functions/.env* file may NEVER carry, whatever the profile. */
 export const FORBIDDEN_FUNCTIONS_ENV_KEYS = Object.freeze(["FUNCTIONS_EMULATOR"]);
