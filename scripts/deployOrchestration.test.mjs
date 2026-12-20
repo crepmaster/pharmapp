@@ -86,6 +86,10 @@ function harness({
   headSha = SHA,
   // Per-stage overrides of the payload hashes: { build: {...}, deploy: {...} }.
   hashes = {},
+  // What `functions:delete <name>` does to the fake remote: "remove" (the
+  // name leaves the inventory), "keep" (the CLI reports success but the name
+  // stays listed) or "fail" (the CLI reports a failure).
+  deleteEffect = "remove",
 } = {}) {
   const calls = [];
   const mutations = [];
@@ -151,6 +155,12 @@ function harness({
       // environment, by identity: not the job environment, not a copy of it.
       assert.equal(opts?.env, ISOLATED_ENV, "the Firebase CLI did not get the isolated environment");
       if (MUTATING_FIREBASE_COMMANDS.includes(args[0])) mutations.push(`firebase ${args.join(" ")}`);
+      if (args[0] === "functions:delete") {
+        if (deleteEffect === "fail") return { ok: false, code: "FIREBASE_COMMAND_FAILED", message: "simulated failure" };
+        const i = inventory.findIndex((r) => r.id === args[1]);
+        if (deleteEffect === "remove" && i >= 0) inventory.splice(i, 1);
+        return { ok: true, stdout: "" };
+      }
       if (args[0] === "functions:list") return { ok: true, stdout: firebaseInventory() };
       if (args[0] === "apps:sdkconfig") {
         const appId = args[2];
@@ -771,6 +781,71 @@ describe("P1 — remote inventory refusals (REQ-3-DEL-01/02) come before any mut
   test("an expected Function in another region → UNSAFE_MIGRATION_REQUIRED", async () => {
     const { h, e } = await expandRefusal({ inventory: [row("alpha", { region: "us-central1" }), row("beta")] });
     assert.equal(e.code, "UNSAFE_MIGRATION_REQUIRED");
+    assertNoMutation(h);
+  });
+});
+
+describe("Lot H1 — the deletion loop of expand (REQ-3-DEL-01), staging allowedDeletions", () => {
+  // The retired endpoint, as the remote inventory lists an HTTPS v2 Function.
+  function retired() {
+    const r = row("createAdminUser", { httpsTrigger: {} });
+    delete r.callableTrigger;
+    return r;
+  }
+  const DELETE = "firebase functions:delete createAdminUser --region europe-west1 --project mediexchange-staging --force";
+
+  test("an allow-listed remote Function is deleted after the snapshot and before any deploy, then confirmed gone", async () => {
+    const inventory = [row("alpha"), row("beta"), retired()];
+    const h = harness({ inventory });
+    await buildJob(h);
+    const r = await deployJob(h);
+    assert.equal(r.ok, true);
+    assert.deepEqual(h.mutations, [
+      DELETE,
+      "firebase deploy --only firestore:indexes --project mediexchange-staging --non-interactive",
+      "firebase deploy --only functions --project mediexchange-staging --non-interactive",
+      "firebase deploy --only hosting:admin --project mediexchange-staging --non-interactive",
+      "firebase deploy --only hosting:app --project mediexchange-staging --non-interactive",
+      "firestore.setProof",
+    ]);
+    // The rollback snapshot covers the Function before it is deleted.
+    assert.ok(h.stageCalls().some((c) => c.startsWith("inspect.functions") && c.includes("createAdminUser")),
+      "the snapshot did not cover the Function about to be deleted");
+    assertSequence(h.stageCalls(), ["firebase functions:list", "inspect.functions", "inspect.rules",
+      "fs.write .deploy/rollback-before-", "localEndpoints", DELETE, "firebase functions:list",
+      "firebase deploy --only firestore:indexes", "firebase deploy --only functions"]);
+    assert.deepEqual(inventory.map((x) => x.id), ["alpha", "beta"]);
+    assert.equal(h.isLocked(), false);
+  });
+
+  test("a deletion the CLI reports but the inventory still lists → FUNCTION_DELETE_UNCONFIRMED, nothing deployed", async () => {
+    const h = harness({ inventory: [row("alpha"), row("beta"), retired()], deleteEffect: "keep" });
+    await buildJob(h);
+    const e = await deployRefusal(h);
+    assert.equal(e.code, "FUNCTION_DELETE_UNCONFIRMED");
+    assert.match(e.message, /createAdminUser/);
+    assert.deepEqual(h.mutations, [DELETE]);
+    assertSequence(h.stageCalls(), [DELETE, "firebase functions:list"]);
+    assert.equal(h.isLocked(), false, "the refusal must release the lock it owns");
+  });
+
+  test("a deletion the CLI reports as failed → refused with its code, nothing deployed", async () => {
+    const h = harness({ inventory: [row("alpha"), row("beta"), retired()], deleteEffect: "fail" });
+    await buildJob(h);
+    const e = await deployRefusal(h);
+    assert.equal(e.code, "FIREBASE_COMMAND_FAILED");
+    assert.match(e.message, /delete createAdminUser/);
+    assert.deepEqual(h.mutations, [DELETE]);
+    assert.equal(h.isLocked(), false, "the refusal must release the lock it owns");
+  });
+
+  test("one allow-listed and one unlisted extra → the whole phase refuses before deleting anything", async () => {
+    const h = harness({ inventory: [row("alpha"), row("beta"), retired(), row("legacyThing")] });
+    await buildJob(h);
+    const e = await deployRefusal(h);
+    assert.equal(e.code, "UNEXPECTED_REMOTE_FUNCTION");
+    assert.match(e.message, /legacyThing/);
+    assert.doesNotMatch(e.message, /createAdminUser/);
     assertNoMutation(h);
   });
 });

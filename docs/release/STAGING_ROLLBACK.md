@@ -16,6 +16,23 @@ snapshot après la démo. Si un Function nouvellement ajouté ne figure pas
 dans le snapshot, il faudra l'identifier et le retirer séparément après
 revue ; ce bloc ne supprime aucune Function.
 
+Une Function **supprimée** par `expand` (liste `allowedDeletions` du profil,
+ligne `✓ deleted <nom>` du journal du run) figure dans le snapshot, puisqu'il
+est capturé avant la suppression. Elle n'est **pas** restaurée : la supprimer
+avait un motif (`createAdminUser`, lot H1 de l'étape 4 : création d'un
+`super_admin` sans authentification), et un PATCH sur une Function qui
+n'existe plus échoue. `$deleted` est donc prérempli avec `createAdminUser` ;
+y ajouter tout autre nom affiché `✓ deleted <nom>` par le run avant de lancer
+le bloc. Le bloc fixe `$ErrorActionPreference = 'Stop'` : sans ce réglage, une
+erreur HTTP d'`Invoke-RestMethod` n'arrête que l'instruction en cours, la
+boucle continue, et l'opération du tour précédent peut être relue comme si
+elle était celle du tour courant.
+
+Si `expand` a été relancé après un premier run partiel, restaurer depuis le
+snapshot du **premier** run. Celui d'un run suivant a été pris après les
+mutations du premier : une Function supprimée n'y figure plus, et le code
+d'autres Functions a pu y être déjà remplacé.
+
 La séquence restaure d'abord les anciennes Rules si `contract` les a changées,
 puis les deux sites, puis le code des Functions. Elle crée une **nouvelle**
 révision de chaque Function à partir de sa source précédente. Ce n'est pas un
@@ -24,6 +41,8 @@ arrêter sur la première erreur. Commandes PowerShell depuis la racine du dép�
 avec `gcloud` authentifié pour le projet staging :
 
 ```powershell
+# Toute erreur arrête le bloc entier (voir plus haut).
+$ErrorActionPreference = 'Stop'
 $snapshotFile = '.deploy/rollback-before-REMPLACER/manifest.json'
 $s = Get-Content -LiteralPath $snapshotFile -Raw | ConvertFrom-Json
 if ($s.project -ne 'mediexchange-staging') { throw 'Snapshot hors staging' }
@@ -44,7 +63,13 @@ foreach ($site in @($s.hosting.app, $s.hosting.admin)) {
 }
 
 # Functions v2 : source ancienne seulement ; attendre chaque opération longue.
+# Noms affichés « ✓ deleted <nom> » par le run expand : jamais restaurés.
+# createAdminUser : lot H1. Ajouter ici tout autre nom supprimé par le run.
+$deleted = @('createAdminUser')
 foreach ($f in $s.functions) {
+  if ($deleted -contains $f.name) { continue }
+  $operation = $null
+  $state = $null
   $name = "projects/mediexchange-staging/locations/europe-west1/functions/$($f.name)"
   $url = "https://cloudfunctions.googleapis.com/v2/$($name)?updateMask=buildConfig.source"
   $body = @{ name = $name; buildConfig = @{ source = @{ storageSource = $f.source } } } | ConvertTo-Json -Depth 8

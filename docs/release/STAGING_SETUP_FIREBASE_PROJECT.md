@@ -128,11 +128,28 @@ super_admin.
 Suivre [SPRINT_5_E2E_CLOSURE_PLAN.md](SPRINT_5_E2E_CLOSURE_PLAN.md)
 section 2.2.
 
-- Super admin : créé via Console Auth → custom claims via callable
-  `createAdminUser` ou via `gcloud iam` selon convention.
+- Super admin : compte créé dans la console Auth, puis document
+  `admins/{uid}` créé à la main depuis la console Firestore (`{uid}` = UID
+  du compte Auth). L'endpoint `createAdminUser` est retiré (lot H1 de
+  l'étape 4) : il créait un `super_admin` sans authentification. Champs du
+  document, avec leur **type** Firestore (un mauvais type refuse l'accès
+  sans message clair) :
+
+  | Champ | Type | Valeur | Lu par |
+  |---|---|---|---|
+  | `role` | string | `super_admin` (admin pays : `admin`) | callables admin, panel |
+  | `isActive` | **boolean** | `true` (pas la chaîne `"true"`) | Rules `isActiveAdmin`, callables, panel |
+  | `permissions` | array de strings | super admin : `manage_pharmacies`, `manage_subscriptions`, `verify_payments`, `view_financials`, `manage_admins`, `system_settings` | Rules `isAdminFinancial`, callables |
+  | `countryScopes` | array de strings | codes pays ISO, ex. `GH`. **Obligatoire et non vide pour `admin`** (sinon refus) ; présent, éventuellement vide, pour `super_admin` | Rules `adminHasCountryScope`, callables |
+  | `email` | string | e-mail du compte Auth | panel |
+  | `displayName` | string | nom affiché | panel |
+
+  Les listes de permissions par rôle sont dans
+  `admin_panel/lib/models/admin_user.dart` (`AdminPermissions`).
 - Pharmacies test : créées via l'app mobile (utilise
   `createPharmacyRegistration` Sprint 2A.3, le canonical path).
-- Courier : créé via callable `createCourierUser`.
+- Courier : créé via l'endpoint HTTP `createCourierUser` (pas un callable ;
+  il ne vérifie aucune identité d'appelant ; son sort est hors du lot H1).
 
 ---
 

@@ -96,7 +96,10 @@ export const PROFILES = Object.freeze({
     webBehaviourDefines: Object.freeze({ SANDBOX_UX: "true" }),
     // Repository variables (D12) holding the public web config, per site.
     webConfigEnvPrefix: Object.freeze({ app: "PHARMAPP_STAGING_APP", admin: "PHARMAPP_STAGING_ADMIN" }),
-    allowedDeletions: Object.freeze([]),
+    // REQ-3-DEL-01: remote Functions this profile may delete when the commit
+    // no longer exports them. createAdminUser: step-4 lot H1 (anonymous
+    // super_admin creation, export removed).
+    allowedDeletions: Object.freeze(["createAdminUser"]),
     // L5 (REQ-3-RECETTE-01/02): the fixtures the recette phase drives. UIDs
     // and lot IDs are the deterministic ones prepareDemoStaging.mjs gives in
     // its `create` mode ONLY: in `existing` mode it neither uses these UIDs
