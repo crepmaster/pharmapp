@@ -1,3 +1,14 @@
+> # ⛔ RUNBOOK ARCHIVÉ — NE PAS EXÉCUTER
+>
+> Archivé le 2026-12-20 (déplacé depuis `docs/admin/`, retiré de
+> [ACTIVE_DOCS.md](../../ACTIVE_DOCS.md)). Conservé pour la seule traçabilité.
+>
+> Cette procédure supprime à la main, dans la console Firebase du projet de
+> **production** `mediexchange`, des comptes Auth et des documents Firestore, sans
+> snapshot préalable ni liste fermée. Elle date des tests d'inscription Kenya. La remise
+> à zéro de la prod prévue à l'étape 4 du pilote suivra son propre contrat, avec
+> snapshot préalable : ne pas suivre ce document.
+
 # 🧹 Clean Firebase Database - Manual Instructions
 
 **Purpose:** Delete all pharmacy data to have a clean database for Kenya registration testing

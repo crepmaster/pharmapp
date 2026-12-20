@@ -20,6 +20,23 @@
 > `npm run deploy:staging -- preflight --project=mediexchange-staging` existe ;
 > les phases `expand`, `contract` et `verify` ne sont pas implémentées.
 
+> **Addendum du 2026-12-20 (étape 3 du pilote).** Le circuit décrit ici a été
+> remplacé par celui du contrat
+> [CONTRACT_STEP3_DEPLOY_GHA.md](../release/CONTRACT_STEP3_DEPLOY_GHA.md) (FIGÉ v3.6) :
+> `scripts/deploy.mjs` piloté par des profils (`scripts/deployProfiles.mjs`), et le
+> workflow `deploy.yml` (GitHub Actions, identité WIF, approbation d'André). La
+> commande locale est désormais `npm run deploy -- preflight --project=mediexchange-staging` ;
+> l'orthographe `deploy:staging` citée dans le bandeau ci-dessus n'existe plus dans
+> `package.json`. Seul `preflight` s'exécute hors de GitHub Actions (REQ-3-RUN-01).
+> Les phases staging `expand`, `recette`, `contract` et `verify` sont implémentées et ont
+> été exécutées sur `mediexchange-staging` : cycles complets le 2026-12-19 (SHA
+> `1e23c900`) et le 2026-12-20 (SHA `419f11b9`). La prod reste fermée par construction
+> (`PROMOTION_CHECK_NOT_IMPLEMENTED`, profil prod `remotePhasesEnabled: false`). Les
+> interdictions de déploiement direct et de cible implicite demeurent ; les gardes de
+> `test:deploy` (§4sexies) s'appliquent toujours et tournent en CI (job `deploy-build`).
+> Les §5, §8 et §9 ci-dessous gardent leur date d'origine, sauf la ligne `killTree`
+> du §5, mise à jour le 2026-12-20.
+
 ---
 
 ## 1. Pourquoi ce document existe
@@ -496,7 +513,7 @@ neuf (preuve inter-clones, publiée dans la PR #1).
 | ~~**Seconde occurrence, trouvée le 2026-07-22** : le refus de `checkFirebaseRuntime` dit « must come from **functions'** locked dependencies ». Même oubli que ci-dessus, commis au même moment lors du passage à `tools/deploy`.~~ **RÉSOLU le 2026-07-22** → « must come from **tools/deploy's** locked dependencies ». Code `FIREBASE_CLI_NOT_LOCAL` inchangé. | `scripts/deployChecks.mjs` | ~~Message trompeur dans un refus~~ |
 | **Garde anti-régression (2026-07-22, durci)** : un test **découvre récursivement** les `.js`/`.cjs`/`.mjs` sous `scripts/` et `tools/deploy/bin/` (tests exclus) et scanne leur **texte brut** — la tournure est interdite même en commentaire d'un script exécutable, car un commentaire périmé trompe le lecteur autant qu'un `console.log`. Un test mutant plante un nouveau script et prouve que la découverte dynamique le détecte (là où l'ancienne liste fixe de six fichiers l'aurait manqué). L'ADR conserve l'historique et n'est pas sous ces racines. | `scripts/deployIsolation.test.mjs` | — |
 | ~~Le câblage de `concludeRelease` dans le CLI est couvert par lecture, pas par exécution en sous-processus : le bloc final n'est atteignable qu'avec un worktree propre et poussé.~~ **RÉSOLU (2026-07-27)** : le preflight intégral, exécuté depuis un clone propre et poussé, a traversé le bloc final — `concludeRelease` libère le verrou, écrit le manifeste et affiche « preflight passed ». Le chemin est désormais exercé de bout en bout, pas seulement lu. | `scripts/deploy-staging.mjs` | ~~Couverture~~ résolu |
-| Le chemin POSIX de `killTree` n'est pas exécuté sur cette plateforme. | `scripts/deployRunner.mjs` | Couverture |
+| ~~Le chemin POSIX de `killTree` n'est pas exécuté sur cette plateforme.~~ **Exécuté sous Linux depuis le 2026-12-18** : `test:deploy` tourne dans le job `build` de `deploy.yml` (porte « deploy gate self-test ») et dans le job CI `deploy-build` ; le test « a timeout kills an attached descendant through its process group (POSIX) » y passe. **Limite acceptée par André le 2026-12-18** : un descendant qui appelle `setsid` (lancé en `detached: true`) quitte le groupe de processus et n'est pas atteint par l'arrêt du groupe. Il peut faire échouer un run (le CLI Firebase lance l'émulateur détaché, qui garde alors son port) et, s'il a hérité des sorties du processus, retenir le verdict jusqu'au `timeout-minutes` du job. Le runner CI est jeté après le job ; un préflight local sous Linux ou macOS n'est pas couvert par cet argument. Le test Windows équivalent (descendant détaché) est sauté sous POSIX. Commentaire de référence dans `killTree`. | `scripts/deployRunner.mjs` | Limite acceptée |
 | Tests de terminaison d'arbre anormalement longs (~60 s). | `scripts/deployRunner.test.mjs` | Hygiène |
 
 ### Divergence de résultats de tests — RÉSOLUE (2026-07-22)

@@ -177,16 +177,21 @@ firebase functions:secrets:set ORANGE_CALLBACK_TOKEN
 
 ## Deployment
 
-Deployments go through the single supported entry point, which refuses to
-run unless the commit is clean, pushed and verified:
+Deployments go through a single gated entry point, `scripts/deploy.mjs`.
+Only the `preflight` phase runs locally, with no identity and no remote
+access:
 
 ```bash
-npm run deploy:staging -- preflight --project=mediexchange-staging
+npm run deploy -- preflight --project=mediexchange-staging
 ```
 
-There is deliberately no `npm run deploy` and no direct Firebase CLI deployment:
-a second path would not be gated, and the gate is only worth what it
-declines.
+The remote phases (`expand`, `recette`, `contract`, `verify`) run only in
+the GitHub Actions workflow `deploy.yml` on `main`, dispatched and approved
+by the repository owner; production stays closed until step 4 of the pilot.
+See [docs/release/STAGING_WORKFLOW.md](docs/release/STAGING_WORKFLOW.md).
+
+There is deliberately no direct Firebase CLI deployment: a second path would
+not be gated, and the gate is only worth what it declines.
 
 ## Code Quality
 

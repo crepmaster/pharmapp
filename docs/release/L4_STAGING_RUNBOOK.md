@@ -2,7 +2,7 @@
 
 > Contrat : [CONTRACT_STEP3_DEPLOY_GHA.md](CONTRACT_STEP3_DEPLOY_GHA.md) §3.1 L4, §4.1, GHA-06, P7, P8.
 > Exécutant : **André**, depuis Cloud Shell (`mediexchange-staging`) et l'interface GitHub. Aucun agent n'exécute ces commandes ; aucun ADC local.
-> Rédigé le 04/12/2026. **Exécuté par André le 06/12/2026 sur `mediexchange-staging`** : relevé et écarts en §F. Le premier passage du workflow (P2) reste à faire.
+> Rédigé le 04/12/2026. **Exécuté par André le 06/12/2026 sur `mediexchange-staging`** : relevé et écarts en §F. Premier passage du workflow (P2) réussi le 19/12/2026, nouveau cycle le 20/12 (fin du §F).
 
 Rôles déduits du source de firebase-tools 15.24.0 (REQ-3-IAM-02). Les constats qui vont avec sont en fin de document. La répétition staging (P2) confirme ces rôles ; tout refus observé est consigné ici avant d'ajouter quoi que ce soit.
 
@@ -226,7 +226,9 @@ Compte gcloud : `ebongueandre@gmail.com` (connexion `gcloud auth login` dans Clo
 2. Les mots de passe des trois comptes de recette ont été **reposés** par l'API Identity Toolkit (`accounts:update`, jeton d'André), aucun n'étant connu. Les adresses sont en `@example.com` : la réinitialisation par e-mail de la console ne fonctionne pas pour ces comptes. Un mot de passe intermédiaire du vendeur est apparu dans une capture et a été remplacé aussitôt ; seul le dernier est dans le secret.
 3. Une première saisie de `PHARMAPP_STAGING_ADMIN_SENDER_ID` avait perdu son premier chiffre ; corrigée et relue.
 
-**Reste avant P2** : fusion dans `main` de la branche portant `deploy.yml` (la condition B1 n'accepte que `deploy.yml@refs/heads/main`), puis `MIN_DEPLOYER_SHA` posé sur `main` (le job `gate` refuse tant qu'il vaut `null`), puis le premier passage selon §E.
+**Reste avant P2** *(état du 06/12, soldé)* : fusion dans `main` de la branche portant `deploy.yml` (la condition B1 n'accepte que `deploy.yml@refs/heads/main`), puis `MIN_DEPLOYER_SHA` posé sur `main` (le job `gate` refuse tant qu'il vaut `null`), puis le premier passage selon §E.
+
+**Suite (mise à jour du 20/12/2026).** Branche fusionnée le 08/12 (PR #11) ; `MIN_DEPLOYER_SHA` posé le 08/12 (PR #12), relevé à `55db22a4` le 20/12 (PR #19). **P2 passé le 19/12** au SHA `1e23c900` (runs #7 preflight, #8 expand, #10 recette, #11 contract, #12 verify ; le run #9 a été refusé `RECETTE_FOREIGN_INFLIGHT`, conformément au §E). Nouveau cycle complet le 20/12 au SHA `419f11b9` (runs #13 à #17), après le relèvement du plancher. Aucun refus de permission IAM rencontré : le nom de permission `generateServiceIdentity` n'a pas eu à être lu.
 
 ## G. Contrôle des données avant la recette (REQ-3-DATA-01 : facultatif en staging, sauf le point 3)
 

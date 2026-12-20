@@ -43,13 +43,14 @@ L'alias `staging` → `mediexchange-staging` est **déjà présent** dans `.fire
 
 ## 2. Deploy initial backend
 
-> ⛔ **Le déploiement direct est interdit.** Le point d'entrée commence par :
-> `npm run deploy:staging -- preflight --project=mediexchange-staging`
+> ⛔ **Le déploiement direct est interdit.** En local, seul
+> `npm run deploy -- preflight --project=mediexchange-staging` s'exécute.
 >
-> Les phases `expand`, `contract` et `verify` sont décrites dans
-> [STAGING_WORKFLOW.md](STAGING_WORKFLOW.md). Leur première exécution distante
-> reste à valider. Aucune commande de déploiement Firebase ou GCloud ne doit
-> être exécutée directement. Le reste de ce document conserve le contexte
+> Les phases distantes (`expand`, `recette`, `contract`, `verify`) passent par
+> le workflow `deploy.yml`, décrit dans [STAGING_WORKFLOW.md](STAGING_WORKFLOW.md)
+> §2 ; elles ont été exécutées sur staging (dernier cycle complet le 2026-12-20).
+> Aucune commande de déploiement Firebase ou GCloud ne doit être exécutée
+> directement. Le reste de ce document conserve le contexte
 > historique du setup initial ; suivre le workflow pour l'ordre actuel.
 
 ### 2.1 Ordre-cible du déploiement backend (NON EXÉCUTABLE)

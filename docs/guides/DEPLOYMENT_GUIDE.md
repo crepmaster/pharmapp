@@ -10,11 +10,11 @@
 ## Règle
 
 ```text
-Le déploiement direct est interdit. Le point d'entrée staging est :
-npm run deploy:staging -- preflight --project=mediexchange-staging
+Le déploiement direct est interdit. Seule la phase preflight s'exécute en local :
+npm run deploy -- preflight --project=mediexchange-staging
 
-Les phases expand, contract et verify sont câblées dans ce même point
-d'entrée. Leur première utilisation distante reste à valider sur staging.
+Les phases distantes (expand, recette, contract, verify) ne tournent que dans
+le workflow GitHub Actions deploy.yml de main, lancé et approuvé par André.
 Aucune commande de déploiement Firebase ou GCloud ne doit être exécutée directement.
 ```
 
@@ -35,8 +35,11 @@ Aucune commande de déploiement Firebase ou GCloud ne doit être exécutée dire
   commit et à l'empreinte Functions reconstruite localement.
 - **`verify`** — relit la preuve et contrôle les surfaces distantes.
 
-Le chemin production reste hors périmètre. Voir le workflow staging pour les
-prérequis, l'ordre exact et le statut de validation distante.
+La phase `recette` (vente puis échange aller-retour avec les comptes de
+recette) s'intercale entre `expand` et `contract`. Ces phases ont été
+exécutées sur staging (dernier cycle complet le 2026-12-20). Le chemin
+production reste fermé jusqu'à l'étape 4. Voir le workflow staging pour le
+mode opératoire.
 
 ## Où trouver le reste
 

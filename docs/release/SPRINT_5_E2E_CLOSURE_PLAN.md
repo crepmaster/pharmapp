@@ -355,9 +355,10 @@ Pour chaque scénario PASS exécuté, archiver dans `docs/release/evidence/SPRIN
 
 ## 6. Commandes utiles (cheat sheet)
 
-> ⛔ Sprint 5 est **clos**. Le déploiement direct est interdit ; seul
-> `npm run deploy:staging -- preflight --project=mediexchange-staging` existe.
-> Les phases `expand`/`contract`/`verify` ne sont pas implémentées. Le bloc
+> ⛔ Sprint 5 est **clos**. Le déploiement direct est interdit ; en local, seul
+> `npm run deploy -- preflight --project=mediexchange-staging` s'exécute. Les
+> phases distantes passent par le workflow `deploy.yml` (voir
+> [STAGING_WORKFLOW.md](STAGING_WORKFLOW.md) §2, mise à jour du 2026-12-20). Le bloc
 > ci-dessous documente l'ordre-cible **non exécutable**.
 
 ```text
