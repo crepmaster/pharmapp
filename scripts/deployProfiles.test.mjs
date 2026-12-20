@@ -87,7 +87,9 @@ describe("profile invariants (L1)", () => {
     assert.deepEqual(staging.functionsEnv, { SANDBOX_ENABLED: "true" });
     assert.deepEqual(staging.remoteFunctionsEnv, { SANDBOX_ENABLED: "true" });
     assert.deepEqual(staging.webBehaviourDefines, { SANDBOX_UX: "true" });
-    assert.deepEqual(staging.allowedDeletions, []);
+    // Step-4 lot H1: the only staging deletion allowed is the retired
+    // createAdminUser endpoint. Prod stays empty (REQ-3-DEL-03, REQ-4-DEL-01).
+    assert.deepEqual(staging.allowedDeletions, ["createAdminUser"]);
   });
 
   test("each profile loads the env files firebase-tools reads for ITS project and alias", () => {
