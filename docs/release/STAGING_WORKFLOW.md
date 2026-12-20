@@ -25,84 +25,96 @@ Region functions partout : `europe-west1`. Firestore staging : Native,
 
 ## 2. Déployer une nouveauté sur STAGING
 
-> ⛔ **Le déploiement direct est interdit.** Les quatre phases passent par
-> `scripts/deploy-staging.mjs` et ciblent uniquement `mediexchange-staging`.
-> Cette implémentation est candidate : elle n'a pas encore été exercée sur le
-> projet distant. Une revue du diff et un préflight depuis un commit poussé
-> doivent précéder le premier `expand`.
+> ⛔ **Le déploiement direct est interdit.** Depuis l'étape 3 du pilote (contrat
+> [CONTRACT_STEP3_DEPLOY_GHA.md](CONTRACT_STEP3_DEPLOY_GHA.md), FIGÉ v3.6), les phases
+> distantes ne tournent que dans le workflow GitHub Actions `deploy.yml` de `main`,
+> **lancé et approuvé uniquement par André**. Aucun agent ne lance, ne relance,
+> n'annule ni n'approuve un run (voir [../../CLAUDE.md](../../CLAUDE.md), « RÈGLE A »).
+> L'ancienne procédure locale (`scripts/deploy-staging.mjs`, ADC, identité Firebase CLI
+> du poste, fichier de recette rempli à la main) est retirée ; elle reste dans
+> l'historique Git.
 
-Pré-requis : worktree propre, commit poussé sur sa branche et visible par
-`git ls-remote origin`, Java, ADC pour écrire/lire la preuve Firestore et
-identité Firebase CLI autorisée à déployer sur staging. Le script réinstalle
-les dépendances verrouillées, reconstruit et teste Functions et Rules à
-chaque phase. `expand` reconstruit aussi les deux sites web. Aucune phase
-ne cible la production.
+### 2.1 Phases
 
-Pour `expand`, définir `FLUTTER_ROOT` vers le SDK Flutter (le script invoque
-son binaire Dart natif, sans `flutter.bat`) et fournir les fichiers locaux
-ignorés `pharmapp_unified/lib/firebase_options.dart` et
-`admin_panel/lib/firebase_options.dart`, ainsi que les dossiers d'assets
-déclarés dans leurs `pubspec.yaml`. Définir, pour **chaque** site, les trois
-variables `STAGING_APP_API_KEY`, `STAGING_APP_APP_ID`,
-`STAGING_APP_SENDER_ID`, puis les mêmes avec le préfixe `STAGING_ADMIN`.
-Le script confirme auprès de Firebase que ces valeurs appartiennent aux apps
-Web du projet staging avant de construire quoi que ce soit. Ces sept valeurs
-peuvent être placées dans `.deploy/staging-web.env.json` (ignoré Git). Le
-fichier `functions/.env.mediexchange-staging`, ignoré Git, doit contenir
-`SANDBOX_ENABLED=true` ; un `functions/.env` générique qui définit ce flag
-est refusé.
-
-Séquence contrôlée, à exécuter depuis la racine d'un checkout propre :
-
-```text
-npm run deploy:staging -- preflight --project=mediexchange-staging
-npm run deploy:staging -- expand --project=mediexchange-staging
-npm run deploy:staging -- contract --project=mediexchange-staging
-npm run deploy:staging -- verify --project=mediexchange-staging
-```
-
-Portée réelle :
+Phases staging, dans cet ordre, toutes au **même SHA** (un commit de premier parent de
+`main`) :
 
 | Phase | Portée | Cible |
 |---|---|---|
-| `preflight` | installation, build, tests, hash, anti-dérive ; aucune mutation distante | local |
-| `expand` | Snapshot distant préalable, indexes, Functions, Hosting app puis admin ; comparaison des archives source de toutes les Functions et des fichiers complets des deux versions Hosting ; preuve d'expand écrite dans Firestore staging après succès | staging |
-| `contract` | Rules uniquement, après relecture des artefacts distants et d'un reçu de recette vente + échange vérifié dans Firestore ; comparaison du ruleset actif au fichier local après publication | staging |
+| `preflight` | installation, build, tests (dont `test:deploy` et les Rules), empreinte des Functions, anti-dérive ; aucune mutation distante | staging (lecture) |
+| `expand` | snapshot distant préalable, indexes, Functions, Hosting app puis admin ; comparaison des archives source de toutes les Functions et des fichiers complets des deux versions Hosting ; preuve d'expand écrite dans Firestore staging après succès | staging |
+| `recette` | connexion des trois comptes de recette ; **pré-contrôle en lecture seule avant toute écriture** (REQ-3-RECETTE-04) ; réensemencement borné des comptes ; réparation d'une recette interrompue par les vrais callables ; stock ; vente puis échange aller-retour, frais du coursier contrôlé juste après l'acceptation, deltas de wallet et de stock après chaque règlement ; lot vendeur dépublié ; reçu écrit dans le document de preuve staging | staging |
+| `contract` | Rules uniquement, après relecture des artefacts distants et du reçu de recette, revérifié dans Firestore ; comparaison du ruleset actif au fichier local après publication | staging |
 | `verify` | relit les preuves `expand` et `contract`, les sources Functions, les versions Hosting et le contenu Rules actif ; aucune mutation distante | staging |
 
-Un échec après un déploiement partiel **ne** produit **pas** de preuve de
-succès. Les Rules ne peuvent donc pas être durcies par `contract` tant que
-`expand` n'a pas été relancé et vérifié entièrement. Le document
-`deployment_proofs/staging-functions-expand` est la preuve distante ; le
-manifeste local `.deploy/` n'autorise jamais `contract`.
+Un run = une phase. Chaque run enchaîne trois jobs :
 
-Avant la première mutation, `expand` écrit un snapshot ignoré dans
-`.deploy/rollback-before-<sha8>-<horodatage>/` : manifeste, archives source
-des Functions, versions Hosting app/admin et ruleset actif. Il refuse si les
-anciennes générations du bucket source Functions ne sont pas conservées. La
-procédure de restauration ciblée est dans
-[STAGING_ROLLBACK.md](STAGING_ROLLBACK.md). Conserver ce dossier hors Git.
+- `gate` : valide le dispatch et vérifie que le SHA contient le plancher
+  `MIN_DEPLOYER_SHA`, lu dans `scripts/deployProfiles.mjs` de `main` (REQ-3-PROMO-07) ;
+- `build` : **sans identité**, installe, teste et construit (Functions, et pour
+  `expand` les deux sites web avec la configuration web staging tirée des variables de
+  dépôt `PHARMAPP_STAGING_*`, jamais versionnée) ;
+- `deploy` : seul job avec une identité, WIF vers `deployer-ci@mediexchange-staging`,
+  dans l'environnement GitHub `staging` dont André est l'approbateur requis.
 
-Après `expand`, réaliser les deux parcours sur staging. Créer
-`.deploy/recette-<sha8>.json` avec les ID des propositions réellement créées :
+### 2.2 Mode opératoire (André)
 
-```json
-{"saleProposalId":"ID_PROPOSITION_VENTE","exchangeProposalId":"ID_PROPOSITION_ECHANGE"}
+1. **Actions → deploy → Run workflow**, sur `main`, avec `project` =
+   `mediexchange-staging`, la phase, et le SHA complet (40 caractères).
+2. Attendre la fin du job `build`, relire, puis **approuver** le déploiement en attente
+   sur l'environnement `staging`.
+3. Un seul dispatch à la fois. **Jamais de « Re-run »** : une relance est refusée par
+   WIF (IAM-04) et sa tentative en échec bloquerait la promotion (PROMO-02) ; toute
+   reprise se fait par un **nouveau** dispatch. Ne jamais supprimer un run.
+4. **Avant chaque `recette`** : contrôle du point 3 de
+   [L4_STAGING_RUNBOOK.md](L4_STAGING_RUNBOOK.md) §G (frais de livraison de la ville de
+   recette), obligatoire. Les refus de la recette et le geste attendu sont au §E du même
+   runbook.
+
+Chaque run publie l'artefact `promotion-<phase>` (`promotion-<phase>.json` : projet,
+profil, phase, SHA, empreinte des Functions, horodatage) ; `expand` publie aussi
+`rollback-snapshot-expand`, qui ne contient que le **manifeste** du snapshot pris avant
+la première mutation (générations GCS des anciennes sources Functions, versions
+Hosting, ruleset actif) : les archives source restent dans le bucket versionné. La procédure de
+restauration ciblée [STAGING_ROLLBACK.md](STAGING_ROLLBACK.md) a été écrite pour le
+circuit local (snapshot dans `.deploy/`) : **non revue** pour l'artefact GitHub, à
+relire avant tout usage.
+
+Un échec après un déploiement partiel **ne** produit **pas** de preuve de succès : les
+Rules ne peuvent pas être durcies par `contract` tant que `expand` n'a pas été relancé
+(nouveau dispatch) et vérifié entièrement. Le document
+`deployment_proofs/staging-functions-expand` est la preuve distante.
+
+`contract` relit lui-même les propositions, livraisons et écritures `ledger` staging
+désignées par le reçu. Leur création et achèvement doivent être postérieurs à
+`proof.writtenAt`, l'horodatage serveur de la preuve `expand`. La vente doit être
+`completed`/`delivered`, en GHS, avec un paiement médicament cohérent et un paiement du
+livreur. L'échange doit l'être aussi, avec le contrat de stock transitoire version 1,
+les deux réceptions physiques (`received_pending`), le retour final et les deux frais
+retenus qui s'additionnent au paiement du livreur en GHS. Les ID seuls ne suffisent pas.
+
+### 2.3 En local
+
+Seul `preflight` s'exécute hors de GitHub Actions (REQ-3-RUN-01), sans identité ni accès
+distant :
+
+```text
+npm run deploy -- preflight --project=mediexchange-staging
 ```
 
-`contract` relit lui-même les propositions, livraisons et écritures `ledger`
-staging. Leur création et achèvement doivent être postérieurs à
-`proof.writtenAt`, l'horodatage serveur de la preuve `expand`. La vente doit
-être `completed`/`delivered`, en GHS, avec un paiement médicament cohérent
-et un paiement du livreur. L'échange doit l'être aussi, avec le contrat de
-stock transitoire version 1, les deux réceptions physiques
-(`received_pending`), le retour final et les deux frais retenus qui
-s'additionnent au paiement du livreur en GHS. Les ID seuls ne suffisent pas.
+### 2.4 Dernier cycle et prod
 
-Les clés staging passent par `--dart-define` (jamais committées ; config via
-`firebase apps:sdkconfig web`). `USE_STAGING` est géré dans `pharmapp_unified/lib/main.dart`,
-`admin_panel/lib/main.dart` et `shared/lib/services/authenticated_http_service.dart`
-(miroir du pattern `USE_EMULATOR`). Build prod (sans le flag) → prod inchangée.
+Dernier cycle staging complet : **2026-12-20 au SHA `419f11b9`** (runs #13 preflight,
+#14 expand, #15 recette, #16 contract, #17 verify), même empreinte Functions sur les
+cinq. La prod est **fermée par construction** : profil prod `remotePhasesEnabled: false`
+et promotion refusée par `PROMOTION_CHECK_NOT_IMPLEMENTED` jusqu'au lot de l'étape 4.
+
+### 2.5 Builds staging hors workflow
+
+`USE_STAGING` est géré dans `pharmapp_unified/lib/main.dart`, `admin_panel/lib/main.dart`
+et `shared/lib/services/authenticated_http_service.dart` (miroir du pattern
+`USE_EMULATOR`). Build prod (sans le flag) → prod inchangée. Les clés staging ne sont
+jamais committées.
 
 Recette automatisée S1-S8 (callables) : `functions/scripts/e2eRecetteStaging.mjs`
 (env `STAGING_WEB_API_KEY`).
@@ -179,6 +191,12 @@ apparaît ici → décider migration / backfill avant la promotion prod.
 ---
 
 ## 5. Promouvoir STAGING → PROD
+
+> ⛔ **Promotion prod indisponible à ce jour (2026-12-20).** Elle est refusée par
+> construction (`PROMOTION_CHECK_NOT_IMPLEMENTED`) jusqu'au lot de l'étape 4, qui
+> passera par `deploy.yml` sous son propre contrat. La liste ci-dessous date d'avant
+> l'étape 3 : ce n'est **pas** une procédure. Les audits du point 1 restent des
+> prérequis ; l'ordre du point 3 sera repris par le contrat de l'étape 4.
 
 Une fois la nouveauté validée + démo OK sur staging :
 

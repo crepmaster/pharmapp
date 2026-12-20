@@ -429,7 +429,7 @@ See above (inserted after Pass 3 in the document body).
 
 7. **`functions/src/lib/auth.ts` is a new file (untracked).** It needs to be deployed alongside the functions.
 
-8. **Selective deployment is possible in principle** (déployer un sous-ensemble de functions sans toucher les autres). Note 2026-07-22 : le déploiement direct est interdit ; seul `npm run deploy:staging -- preflight --project=mediexchange-staging` existe, les phases mutantes ne sont pas implémentées.
+8. **Selective deployment is possible in principle** (déployer un sous-ensemble de functions sans toucher les autres). Note 2026-07-22 : le déploiement direct est interdit ; seul `npm run deploy:staging -- preflight --project=mediexchange-staging` existe, les phases mutantes ne sont pas implémentées. Note 2026-12-20 : la commande est devenue `npm run deploy -- preflight --project=mediexchange-staging`, et les phases distantes passent par le workflow `deploy.yml` (voir `docs/release/STAGING_WORKFLOW.md`).
 
 ### Ambiguities
 

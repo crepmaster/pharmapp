@@ -48,9 +48,16 @@ This file lists operational, up-to-date documentation. For deprecated or histori
 - [release/STAGING_SETUP_FIREBASE_PROJECT.md](release/STAGING_SETUP_FIREBASE_PROJECT.md) — Phase 2 stratégie hybride (vrai projet `mediexchange-staging`, ~2h setup, billing Spark/Blaze selon besoin webhooks). **Seule phase qui transite Sprint 5 en PASS** (architect lock 2026-05-14).
 - [release/SPRINT_5_MONITORING_7D.md](release/SPRINT_5_MONITORING_7D.md) — Sprint 5 post-deploy 7j runbook (7 checks Cloud Logging + Firestore, cadence J+0/1/3/7, seuils d'alerte, escalation P0..P3). Runbook manuel — pas de deploy auto (lock #5).
 
+### Déploiement contrôlé — étape 3 (`docs/release/`, `docs/adr/`)
+
+- [release/CONTRACT_STEP3_DEPLOY_GHA.md](release/CONTRACT_STEP3_DEPLOY_GHA.md) — Contrat de l'étape 3 (déploiement par GitHub Actions + WIF), **FIGÉ v3.6** le 2026-12-20. Porte aussi les règles des agents (D6, D7, D13, D15), reprises dans [../CLAUDE.md](../CLAUDE.md) « RÈGLE A » et [../AGENTS.md](../AGENTS.md).
+- [release/L4_STAGING_RUNBOOK.md](release/L4_STAGING_RUNBOOK.md) — L4 staging (WIF, compte de déploiement, environnement GitHub), exécuté par André le 2026-12-06 ; §E phase `recette`, §G contrôle des données avant la recette (point 3 obligatoire).
+- [release/STAGING_WORKFLOW.md](release/STAGING_WORKFLOW.md) — Procédure staging : environnements, phases de `deploy.yml`, copie prod → staging, garde-fous.
+- [adr/ADR-002-consolidated-deployment-surface.md](adr/ADR-002-consolidated-deployment-surface.md) — Surface de déploiement consolidée : interdiction du déploiement direct, gardes de `test:deploy`.
+
 ### Admin runbooks (`docs/admin/`)
 
-- [admin/CLEAN-FIREBASE-DATABASE.md](admin/CLEAN-FIREBASE-DATABASE.md) — Database cleanup procedure.
+- Aucun runbook actif. L'ancienne procédure de suppression manuelle de données en prod (`CLEAN-FIREBASE-DATABASE.md`) est archivée depuis le 2026-12-20 : [archive/admin/CLEAN-FIREBASE-DATABASE.md](archive/admin/CLEAN-FIREBASE-DATABASE.md).
 
 ### Agent knowledge base (`docs/agent_knowledge/`)
 

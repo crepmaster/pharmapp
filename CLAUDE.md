@@ -6,6 +6,60 @@ Guide de référence pour Claude Code sur ce dépôt. **Source de vérité uniqu
 
 ---
 
+## 📍 ÉTAT AU 2026-12-20 — étape 3 : circuit de déploiement staging en place
+
+- **Feuille de route du pilote** : 1) fusion démo → main ✅ (01/12) ; 2) sécurité ADC ✅ (03/12 : ADC local révoqué, admins prod désactivés) ; 3) déploiement contrôlé par GitHub Actions + WIF : **staging opérationnel, prod fermée** ; 4) reset prod + config GH/Accra + déploiement ; 5) facturation ; 6) cutover argent réel ; 7) zones/transporteur.
+- **Contrat de l'étape 3** : [docs/release/CONTRACT_STEP3_DEPLOY_GHA.md](docs/release/CONTRACT_STEP3_DEPLOY_GHA.md), **FIGÉ v3.6** (20/12/2026, par André). Exécution L4 staging (WIF, compte de déploiement, environnement GitHub) : [docs/release/L4_STAGING_RUNBOOK.md](docs/release/L4_STAGING_RUNBOOK.md).
+- **Circuit** : workflow `deploy.yml` sur `main`, une phase par dispatch, jobs `gate` → `build` (sans identité) → `deploy` (identité WIF `deployer-ci@mediexchange-staging`, environnement GitHub `staging`, approbateur André). Phases staging : `preflight`, `expand`, `recette`, `contract`, `verify`. Détail : [STAGING_WORKFLOW.md](docs/release/STAGING_WORKFLOW.md) §2.
+- **Cycles staging passés** : 19/12 au SHA `1e23c900` (runs #7, #8, #10, #11, #12) ; **20/12 au SHA `419f11b9`** (runs #13 à #17), tous lancés et approuvés par André, empreinte Functions `sha256:debb081c…f24669` identique sur les cinq. Le plancher `MIN_DEPLOYER_SHA` vaut `55db22a4` depuis la PR #19 : `1e23c900` n'est plus promouvable, **`419f11b9` est le candidat de l'étape 4**.
+- **Prod fermée par construction** : le profil prod a `remotePhasesEnabled: false` ([scripts/deployProfiles.mjs](scripts/deployProfiles.mjs)) et la promotion est refusée par `PROMOTION_CHECK_NOT_IMPLEMENTED` ([scripts/deployChecks.mjs](scripts/deployChecks.mjs)) tant que le lot de l'étape 4 n'a pas implémenté PROMO-02/04 et PROD-03 (contrat à écrire).
+- **Protection de `main`** (réglée par André) : PR obligatoire ; trois contrôles requis (`functions-tests`, `firestore-rules`, `deploy-build`), branche à jour ; **revue des propriétaires de code requise**, avec `.github/CODEOWNERS` = `* @crepmaster` (D15) : toute PR, documentation comprise, attend l'approbation d'André.
+- **Rectificatif de la section du 01/12 ci-dessous** : le constat bloquant (1) est dépassé (le verrou `ALLOWED_PROJECT` a été remplacé par les profils de `scripts/deployProfiles.mjs` ; la prod reste fermée comme dit ci-dessus) ; le constat (3) est clos (ADC révoqué le 03/12). Le constat (2), aucun versement réel, reste vrai.
+
+---
+
+## 🚨 RÈGLE A — Agents : compte GitHub, PR, déploiements (2026-12-20)
+
+Règles du contrat de l'étape 3 (décisions D6, D7, D11/A9, D13, D15 de
+[CONTRACT_STEP3_DEPLOY_GHA.md](docs/release/CONTRACT_STEP3_DEPLOY_GHA.md)), reprises ici
+parce que ce fichier est chargé dans chaque session. **En cas de divergence, le contrat
+figé fait foi.** Elles valent pour tout agent : Claude Code, Codex ou autre. Le même
+texte, abrégé, est dans [AGENTS.md](AGENTS.md).
+
+1. **Compte.** Les agents travaillent sous le compte GitHub **`paulerenee`** (D6).
+   **Avant chaque `git push` et chaque création de PR**, vérifier que
+   `gh api user --jq .login` rend `paulerenee`, et le dire. Sinon : s'arrêter et
+   prévenir André.
+2. **Jeton `crepmaster` : présent, jamais utilisé** (D13). L'outil `gh` du poste garde
+   un jeton du compte `crepmaster`. Aucun agent ne s'en sert, ni pour pousser, ni pour
+   ouvrir une PR, ni pour lancer, relancer, annuler ou approuver un run, ni pour
+   approuver ou fusionner une PR. Aucun agent ne bascule `gh` vers ce compte.
+3. **Jamais github.com par le navigateur** (D7, A10). Aucun agent n'agit sur github.com
+   par une extension de navigateur ou par contrôle d'écran. Les réglages GitHub
+   (protection de branche, environnements, secrets, variables) sont faits par André
+   seul ; l'agent peut le guider.
+4. **Fichiers `.github/`** : poussés par André depuis Cloud Shell (bundle préparé par
+   l'agent), jamais par un agent (D13).
+5. **PR.** Ouvertes par `paulerenee`, en état prêt (pas en brouillon, sinon la demande
+   de revue au propriétaire de code ne part pas). Toute PR, documentation comprise,
+   attend l'approbation d'André (D15) ; **André fusionne, aucun agent ne fusionne ni
+   n'approuve**. Personne ne demande à une session cloud de relire, d'approuver ou de
+   fusionner une PR (A9). Un push sur une PR déjà approuvée annule l'approbation
+   (« Dismiss stale ») : prévenir André avant.
+6. **Déploiements.** Aucun déploiement direct (voir « Deploy » plus bas). `deploy.yml`
+   est **lancé et approuvé uniquement par André**, depuis son compte. Un seul dispatch
+   à la fois ; **jamais de « Re-run »**, toujours un nouveau dispatch (une relance est
+   refusée par WIF, IAM-04, et sa tentative en échec bloque la promotion, PROMO-02) ;
+   ne jamais supprimer un run.
+7. **Avant chaque push, documentation comprise** : lancer `npm run test:deploy` à la
+   racine et montrer la sortie. `scripts/deploySurface.test.mjs` lit tous les `.md` et
+   `.txt` actifs : une commande de déploiement citée dans un document le casse.
+8. **Secrets.** Ne jamais demander à André un code, un mot de passe ou un jeton ; ne
+   jamais reproduire la valeur d'une variable `PHARMAPP_STAGING_*` ou d'un secret
+   `PHARMAPP_RECETTE_*`.
+
+---
+
 ## 📍 ÉTAT AU 2026-12-01 — après la démo Ordre, cap sur le pilote Accra
 
 - **Démo à l'Ordre des pharmaciens (28/09/2026)** sur `mediexchange-staging` (Ghana/Kumasi, GHS) : vente + échange aller-retour, coursier web. Code démo = branche `demo/ordre-pharmaciens-2026-09-28` (SHA `43bd5201`), fusionnée dans `main` le 2026-12-01 (avec le correctif du test de concurrence `firestore-rules-proposal-accept-concurrency`). Runbook : [docs/release/ORDRE_DEMO_RUNBOOK.md](docs/release/ORDRE_DEMO_RUNBOOK.md).
@@ -323,17 +377,20 @@ cd functions && npm run serve      # emulator (functions only)
 
 ### Deploy
 
-**Le déploiement direct est interdit.** Le point d'entrée contrôlé est :
+**Le déploiement direct est interdit.** Seule la phase `preflight` s'exécute hors de
+GitHub Actions (REQ-3-RUN-01), sans identité ni accès distant :
 
 ```bash
-npm run deploy:staging -- preflight --project=mediexchange-staging
+npm run deploy -- preflight --project=mediexchange-staging
 ```
 
-Les phases `expand`, `contract` et `verify` sont décrites dans
-[STAGING_WORKFLOW.md](docs/release/STAGING_WORKFLOW.md). Elles exigent le même
-préflight local et, pour `contract`, une preuve distante de l'`expand`.
-Aucune commande de déploiement Firebase ou GCloud ne doit être exécutée
-directement (voir [ADR-002](docs/adr/ADR-002-consolidated-deployment-surface.md)).
+Les phases distantes (`expand`, `recette`, `contract`, `verify`) ne tournent que dans
+le workflow `deploy.yml` de `main`, lancé et approuvé par André (RÈGLE A, point 6).
+Procédure : [STAGING_WORKFLOW.md](docs/release/STAGING_WORKFLOW.md) §2. La prod est
+fermée par construction (voir l'état au 2026-12-20). L'ancienne commande
+`npm run deploy:staging` n'existe plus dans `package.json`. Aucune commande de
+déploiement Firebase ou GCloud ne doit être exécutée directement (voir
+[ADR-002](docs/adr/ADR-002-consolidated-deployment-surface.md)).
 
 ### Audit drift remote vs local
 
