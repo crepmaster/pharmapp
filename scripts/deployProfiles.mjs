@@ -35,9 +35,13 @@ export const DEPLOY_WORKFLOW_REF = "crepmaster/pharmapp/.github/workflows/deploy
  *   55db22a4 = merge commit of PR #18 (20/12/2026), the first commit of
  *     `main` whose recette refuses before any business write
  *     (REQ-3-RECETTE-04, contract v3.4). An older SHA would still reseed the
- *     fixture accounts before refusing.
+ *     fixture accounts before refusing;
+ *   00c96915 = merge commit of PR #22 (20/12/2026), the first commit of
+ *     `main` without the anonymous createAdminUser endpoint (lot H1) and
+ *     whose staging profile lists it in allowedDeletions. An older SHA would
+ *     redeploy that endpoint, or recreate it publicly once it is deleted.
  */
-export const MIN_DEPLOYER_SHA = "55db22a4b041042fa251a8001d4a114205395c04";
+export const MIN_DEPLOYER_SHA = "00c96915329eca24ce3c8b2f6155821c0b5f8fb5";
 
 /** Keys a functions/.env* file may NEVER carry, whatever the profile. */
 export const FORBIDDEN_FUNCTIONS_ENV_KEYS = Object.freeze(["FUNCTIONS_EMULATOR"]);
