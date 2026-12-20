@@ -162,7 +162,6 @@ export const health = onRequest({ region: "europe-west1", cors: true }, (_req, r
 export {
   createPharmacyUser,
   createCourierUser,
-  createAdminUser,
   cleanupTestUserUnified
 } from "./auth/unified-auth-functions.js";
 

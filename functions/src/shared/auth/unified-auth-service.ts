@@ -17,12 +17,17 @@ export class UnifiedAuthService {
    * This is the core method that prevents code duplication
    */
   static async createUserWithProfile(params: {
-    userType: 'pharmacy' | 'courier' | 'admin';
+    userType: 'pharmacy' | 'courier';
     email: string;
     password: string;
     profileData: Record<string, any>;
   }): Promise<{ uid: string; user: UserRecord }> {
     const { userType, email, password, profileData } = params;
+    // Lot H1: no admin account is ever created here. The check runs before
+    // any Auth or Firestore write, so a refused type leaves nothing behind.
+    if (userType !== 'pharmacy' && userType !== 'courier') {
+      throw new Error(`Unsupported user type: ${String(userType)}`);
+    }
     let userRecord: UserRecord | null = null;
 
     try {
@@ -149,34 +154,6 @@ export class UnifiedAuthService {
   }
 
   /**
-   * Create admin user with specific validation
-   */
-  static async createAdminUser(params: {
-    email: string;
-    password: string;
-    fullName: string;
-    role?: 'admin' | 'super_admin';
-  }): Promise<{ uid: string; user: UserRecord }> {
-    // Validate admin-specific fields
-    this.validateAdminData(params);
-
-    const adminRole = params.role || 'admin';
-    const profileData = {
-      fullName: params.fullName,
-      role: adminRole,
-      isActive: true,
-      permissions: adminRole === 'super_admin' ? ['all'] : ['basic'],
-    };
-
-    return this.createUserWithProfile({
-      userType: 'admin',
-      email: params.email,
-      password: params.password,
-      profileData,
-    });
-  }
-
-  /**
    * Validate pharmacy creation data
    */
   private static validatePharmacyData(params: any): void {
@@ -221,40 +198,12 @@ export class UnifiedAuthService {
   }
 
   /**
-   * Validate admin creation data
-   */
-  private static validateAdminData(params: any): void {
-    const required = ['email', 'password', 'fullName'];
-    for (const field of required) {
-      if (!params[field] || params[field].trim() === '') {
-        throw new Error(`Missing required admin field: ${field}`);
-      }
-    }
-
-    // Validate email format
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(params.email)) {
-      throw new Error('Invalid email format');
-    }
-
-    // Validate password strength
-    if (params.password.length < 6) {
-      throw new Error('Password must be at least 6 characters long');
-    }
-
-    // Validate admin role
-    if (params.role && !['admin', 'super_admin'].includes(params.role)) {
-      throw new Error('Invalid admin role. Must be "admin" or "super_admin"');
-    }
-  }
-
-  /**
    * Get Firestore collection name for user type
    */
-  private static getCollectionName(userType: 'pharmacy' | 'courier' | 'admin'): string {
+  private static getCollectionName(userType: 'pharmacy' | 'courier'): string {
     const collections = {
       pharmacy: 'pharmacies',
       courier: 'couriers',
-      admin: 'admins',
     };
     return collections[userType];
   }
@@ -278,7 +227,7 @@ export class UnifiedAuthService {
    */
   private static async initializeUserWallet(
     userId: string,
-    userType: 'pharmacy' | 'courier' | 'admin'
+    userType: 'pharmacy' | 'courier'
   ): Promise<void> {
     try {
       // Create wallet document with zero balance

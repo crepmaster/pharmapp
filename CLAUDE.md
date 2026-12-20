@@ -118,7 +118,7 @@ Si un document interne (ou une mémoire stale) mentionne `pharmacy_app/` ou `cou
 - **Payments mobile money** : `mtnMomoTopupIntent`, `mtnMomoCheckStatus`, `momoWebhook`, `orangeWebhook`, `topupIntent`
 - **Paystack (Ghana)** : `paystackTopupIntent`, `paystackWebhook`
 - **Notifications in-app** : `onDeliveryCreatedNotifyCouriers`, `onDeliveryStatusChangedNotifyPharmacies`
-- **Auth unifiée** : `createPharmacyUser`, `createCourierUser`, `createAdminUser`, `cleanupTestUserUnified`
+- **Auth unifiée** : `createPharmacyUser`, `createCourierUser`, `cleanupTestUserUnified` (`createAdminUser` retiré, lot H1 de l'étape 4 : il créait un `super_admin` sans authentification)
 - **Legacy exchange (REST)** : `createExchangeHold`, `exchangeCapture`, `exchangeCancel`
 - **Validation gateways** : `validateInventoryAccess`, `validateProposalAccess`, `validateAnalyticsAccess`, `health`
 
