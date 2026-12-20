@@ -181,6 +181,32 @@ describe("REQ-3-RUN-01 / D5 — run context", () => {
       [{ ...base, PHARMAPP_DEPLOY_ENVIRONMENT: undefined }, "WRONG_ENVIRONMENT"],
     ];
     for (const [env, code] of cases) assert.equal(checkRunContext({ phase: "expand", profile: staging, env }).code, code);
+    // The deploy stage, the one with an identity, keeps all three conditions.
+    for (const [env, code] of cases) {
+      assert.equal(checkRunContext({ phase: "expand", profile: staging, env, stage: "deploy" }).code, code, `deploy stage: ${code}`);
+    }
+  });
+
+  test("v3.3 exception: the build stage of any phase needs GITHUB_ACTIONS=true only (REQ-3-CI-01)", () => {
+    const ciYml = { GITHUB_ACTIONS: "true", GITHUB_WORKFLOW_REF: "crepmaster/pharmapp/.github/workflows/ci.yml@refs/pull/17/merge" };
+    for (const p of [staging, prod]) {
+      for (const phase of p.phases.filter((ph) => ph !== "preflight")) {
+        const verdict = checkRunContext({ phase, profile: p, env: ciYml, stage: "build" });
+        assert.equal(verdict.ok, true, `${p.name} ${phase}`);
+        assert.equal(verdict.ci, true, `${p.name} ${phase}: the build stage must run as CI (checkout check, stage required)`);
+      }
+    }
+    assert.equal(checkRunContext({ phase: "expand", profile: staging, env: { GITHUB_ACTIONS: "true" }, stage: "build" }).ok, true);
+  });
+
+  test("v3.3 exception: never outside Actions, and only for the exact stage 'build'", () => {
+    for (const env of [{}, { GITHUB_ACTIONS: "1" }, { GITHUB_ACTIONS: "TRUE" }, { GITHUB_WORKFLOW_REF: DEPLOY_WORKFLOW_REF, PHARMAPP_DEPLOY_ENVIRONMENT: "staging" }]) {
+      assert.equal(checkRunContext({ phase: "expand", profile: staging, env, stage: "build" }).code, "NOT_IN_CI", JSON.stringify(env));
+    }
+    const ciYml = { GITHUB_ACTIONS: "true", GITHUB_WORKFLOW_REF: "crepmaster/pharmapp/.github/workflows/ci.yml@refs/heads/main" };
+    for (const stage of ["deploy", null, undefined, "Build", "build ", "build,deploy"]) {
+      assert.equal(checkRunContext({ phase: "expand", profile: staging, env: ciYml, stage }).code, "WRONG_WORKFLOW", String(stage));
+    }
   });
 
   test("prod remote phases are closed; staging ones open; preflight always open", () => {

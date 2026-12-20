@@ -1,12 +1,13 @@
 # Contrat — Étape 3 : déploiement contrôlé étendu à la production via GitHub Actions
 
-- **Statut** : **FIGÉ v3.2 — 03/12/2026, par André.** Aucune ligne de code ni aucune ressource GCP/GitHub ne doit être créée sans un go explicite d'André, distinct du gel (hors L0, réalisé par André lui-même). Toute modification ultérieure de ce contrat exige un nouveau gel.
+- **Statut** : **FIGÉ v3.3 — 20/12/2026, par André.** Aucune ligne de code ni aucune ressource GCP/GitHub ne doit être créée sans un go explicite d'André, distinct du gel (hors L0, réalisé par André lui-même). Toute modification ultérieure de ce contrat exige un nouveau gel.
 - **Historique** :
   - v1 (03/12) : « non gelable », 3 BLOQUANTS, 14 MAJEURS, 9 MINEURS.
   - v2 (03/12) : structure réécrite ; round 2 : « gelable après corrections », 1 BLOQUANT (N1), 7 MAJEURS (N2-N8 + points c, e), mineurs.
   - v3 (03/12) : corrections du round 2 et décisions D6-D8 d'André ; round 3 : « gelable après corrections », 7 MAJEURS (V3-1 à V3-7), 7 MINEURS, sans changement de structure.
   - v3.1 (03/12) : corrections du round 3 ; round 4 (vérification ciblée) : « gelable après corrections », 8 MAJEURS (M1-M8), 9 MINEURS, sans changement de structure.
   - v3.2 (03/12) : corrections du round 4. Traitement de chaque constat en annexe A.
+  - v3.3 (20/12, gel André) : consigne les amendements validés depuis v3.2 — Précision L5 sous REQ-3-RECETTE-02 (04/12, `9b90c831`) ; fusion du lot dans `main` avant P2 (06/12, §8 point 4) ; D13 et note P0a (19/12, `543ea437`) ; exception `build` à REQ-3-RUN-01 et REQ-3-CI-01 (20/12).
 - **Base** : `main` @ `4d3ba293` (fusion de la démo, PR #9). Dépôt `crepmaster/pharmapp`, **public**.
 - **Prolonge** : [ADR-002](../adr/ADR-002-consolidated-deployment-surface.md). Ses décisions gelées restent en vigueur sauf mention contraire : exécution sans shell, CLI Firebase locale épinglée, phases distinctes, preuve distante, aucune commande sans projet explicite.
 - **Feuille de route** : 1 fusion ✅, 2 sécurité ADC ✅, **3 ce contrat**, 4 reset prod + config GH/Accra + premier déploiement prod, 5 facturation, 6 cutover argent réel, 7 zones/transporteur.
@@ -146,6 +147,7 @@ Toute autre mutation prod (versionnement du bucket des sources, journaux Data Ac
 
 ### 4.2 Garde-fou d'exécution
 - `REQ-3-RUN-01` — Hors `preflight`, `scripts/deploy.mjs` refuse si `GITHUB_ACTIONS != true`, si `GITHUB_WORKFLOW_REF` n'est pas `crepmaster/pharmapp/.github/workflows/deploy.yml@refs/heads/main`, ou si l'environnement GitHub déclaré ne correspond pas au profil. Garde-fou contre l'erreur ; la frontière réelle est WIF + D6.
+  - **Exception (v3.3, 20/12/2026)** : le stage `build` d'une phase est accepté dans **tout** workflow GitHub Actions (`GITHUB_ACTIONS == true`), sans condition sur `GITHUB_WORKFLOW_REF` ni sur l'environnement déclaré. Ce stage n'a aucune identité (refus `BUILD_HAS_IDENTITY`), ne fait aucun accès distant et s'arrête avant toute opération sur un projet. Il sert au job REQ-3-CI-01. Localement, seul `preflight` reste permis. Le stage `deploy` reste réservé à `deploy.yml` sur `main`.
 
 ### 4.3 Workflow
 - `REQ-3-GHA-01` — Actions tierces épinglées par SHA complet. Aucun cache Actions (`setup-node` sans `cache:`, pas de cache Flutter) dans `deploy.yml`. SDK Flutter épinglé par version **et** somme de contrôle.
@@ -161,6 +163,7 @@ Toute autre mutation prod (versionnement du bucket des sources, journaux Data Ac
 - `REQ-3-GHA-07` — `concurrency` : **un groupe unique `deploy`** posé sur le **job `deploy`** (pas au niveau du workflow), `cancel-in-progress: false`. **Non vérifié, à prouver par essai pendant P2** : qu'un run prod en attente d'approbation ne bloque pas staging (ordre entre attente d'environnement et prise du groupe), et le sort d'un second job en attente dans le groupe (GitHub annule le job en attente le plus ancien quand un plus récent arrive). Mode opératoire tant que ce n'est pas prouvé : **un seul dispatch à la fois**. Les contrôles PROMO s'exécutent dans le job `deploy`, **après** l'approbation. Le verrou fichier reste pour les `preflight` locaux.
 - `REQ-3-GHA-08` — Configuration web publique : voir GHA-03. Mots de passe des comptes de recette en **secrets** de l'environnement `staging`, injectés **seulement** dans le step de recette. Aucune valeur sensible en argument de commande. `redactSecrets` couvre en plus les jetons `ya29.`, les JWT et les mots de passe de recette.
 - `REQ-3-GHA-09` — Le fichier d'identifiants écrit par l'action d'authentification Google est placé **hors** de l'espace de travail (ou git-ignoré et exclu des artefacts), sans quoi le contrôle « arbre propre » échoue.
+- `REQ-3-CI-01` — `ci.yml` porte un job `deploy-build` qui exécute, à chaque push et pull request, le stage `build` de la phase `expand` du profil staging, dans les mêmes conditions que le job `build` de `deploy.yml` : Node 22 et Java 21 sans cache, SDK Flutter épinglé par la même version et la même somme de contrôle, mêmes variables de configuration web (D12), `PHARMAPP_DEPLOY_SHA` = commit testé. Permissions `contents: read`, ni `id-token`, ni environnement GitHub, aucun artefact publié. Un test de parité dans la suite du déployeur échoue si les deux jobs divergent : version et somme Flutter, versions Node et Java, commande de build, liste des variables. Résiduels : (1) une PR venant d'un fork peut ne pas recevoir les variables de dépôt (à vérifier) : le build refuse alors, en échec fermé ; (2) ce job ne remplace pas le `build` de `deploy.yml`, qui reste seul à produire l'artefact déployé.
 
 ### 4.4 Promotion staging → prod
 - `REQ-3-PROMO-01` — Grâce à L6, l'arbre Functions empaqueté est **identique** pour les deux projets ; l'empreinte Functions d'un SHA est donc la même en staging et en prod.
@@ -222,6 +225,7 @@ Toute autre mutation prod (versionnement du bucket des sources, journaux Data Ac
 | P12 | Liste blanche `.env` | Commit d'essai ajoutant une clé hors liste à un `.env` suivi → refus par `ci.yml` sur la branche, **seul contrôle opposable** (le pre-commit se contourne par `--no-verify` ou `core.hooksPath`, §2.4-21 : il est un confort, son refus est consigné mais ne vaut pas preuve). Exécuté dans un clone propre. |
 | P13 | Identité du build | `build-info.json` servi par staging après P2 == `{projet: mediexchange-staging, sha, profil: staging}` **et** `projectId` exposé à l'exécution par l'app staging == `mediexchange-staging` (L8b). Cas négatif : build sans `PHARMAPP_FIREBASE_PROJECT_ID` → refus au build ou au démarrage, jamais de repli sur `demo-pharmapp`. |
 | P11 | Revue | Revue d'architecte (agent Claude) du code ; constats traités par écrit. |
+| P14 | Build en CI (REQ-3-CI-01) | Le job `deploy-build` est vert sur la PR qui l'introduit, et le test de parité détecte chaque divergence introduite exprès (mutations). |
 
 ## 6. Prérequis posés pour l'étape 4
 

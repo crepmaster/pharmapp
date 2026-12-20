@@ -113,6 +113,17 @@ export function checkProject(project) {
  *
  * `PHARMAPP_DEPLOY_ENVIRONMENT` is set by the workflow from the same
  * expression as the job's `environment:` (GitHub exposes no variable for it).
+ *
+ * Exception (contract v3.3, REQ-3-CI-01): the `build` stage of any phase is
+ * accepted in ANY GitHub Actions workflow, whatever its workflow ref or
+ * declared environment. That stage refuses the OIDC request variables and
+ * GOOGLE_APPLICATION_CREDENTIALS (BUILD_HAS_IDENTITY, checked right after),
+ * makes no call to any Firebase/GCP project (it does download npm, pub and
+ * Flutter packages, and the Rules suite runs a local emulator on a demo
+ * project) and returns before any project operation;
+ * ci.yml runs it on every push and pull request. Locally it stays
+ * refused (NOT_IN_CI): only `preflight` runs outside Actions. The `deploy`
+ * stage keeps all three conditions.
  */
 export function checkRunContext({ phase, profile, env, stage = null }) {
   // A preflight's deploy stage reads the project with an identity
@@ -121,6 +132,7 @@ export function checkRunContext({ phase, profile, env, stage = null }) {
   if (env?.GITHUB_ACTIONS !== "true") {
     return refuse("NOT_IN_CI", `Phase '${phase}' runs only in GitHub Actions (deploy.yml). Locally, only 'preflight' is allowed.`);
   }
+  if (stage === "build") return accept({ ci: true });
   if (env?.GITHUB_WORKFLOW_REF !== DEPLOY_WORKFLOW_REF) {
     return refuse("WRONG_WORKFLOW", `Phase '${phase}' runs only from ${DEPLOY_WORKFLOW_REF}; got '${env?.GITHUB_WORKFLOW_REF ?? "<unset>"}'.`);
   }

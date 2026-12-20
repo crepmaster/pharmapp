@@ -1,6 +1,7 @@
 /**
  * L3 — structure of .github/workflows/deploy.yml (step-3 contract §3.1 L3,
- * REQ-3-GHA-01/02/03/04/07/09/10, REQ-3-PROMO-07).
+ * REQ-3-GHA-01/02/03/04/07/09/10, REQ-3-PROMO-07), and REQ-3-CI-01 (v3.3):
+ * parity of ci.yml's deploy-build job with deploy.yml's build job.
  *
  * The repository has no YAML parser among its dependencies and this test adds
  * none: it reads the file by indentation, which is enough for a workflow
@@ -268,5 +269,252 @@ describe("L3 — the structure checks bite (planted variants of the real file)",
   ];
   for (const [label, text] of cases) {
     test(`planted: ${label}`, () => assert.notDeepEqual(PROBLEMS[label](text), [], "the planted defect was not seen"));
+  }
+});
+
+// ---------------------------------------------------------------------------
+// REQ-3-CI-01 (contract v3.3) — ci.yml's deploy-build job runs the build stage
+// of a staging expand under the same conditions as deploy.yml's build job.
+// The check compares the two jobs step by step; the ONLY tolerated
+// differences are listed in DEPLOY_ONLY_LINES (they read dispatch inputs, which
+// ci.yml does not have) and the upload step, which ci.yml must not have.
+//
+// Text, not YAML semantics: an equivalent rewrite on one side only (keys
+// reordered, other quoting, flow style, an anchor, an edited end-of-line
+// comment such as `# v4.4.0`) is reported as a divergence. That is a false
+// positive by design and fails closed: mirror the edit on the other side.
+// ---------------------------------------------------------------------------
+const CI_WORKFLOW = path.join(REPO, ".github", "workflows", "ci.yml");
+const REAL_CI = fs.readFileSync(CI_WORKFLOW, "utf8").replace(/\r\n/g, "\n");
+
+const DEPLOY_ONLY_LINES = new Set([
+  // deploy.yml extracts the dispatched SHA; ci.yml the tested commit (default).
+  "ref: ${{ inputs.sha }}",
+  // deploy.yml builds Flutter for expand only; ci.yml always runs expand.
+  "if: inputs.phase == 'expand'",
+]);
+// Both jobs' keys are frozen: a key added on EITHER side (job env, container,
+// defaults, services, if, continue-on-error…) changes the conditions of one
+// job only (architect review CI-01, MAJEUR-1). deploy.yml's PROJECT, PHASE and
+// SHA come from its workflow env, compared by name below.
+const CI_JOB_KEYS = ["name", "runs-on", "timeout-minutes", "permissions", "env", "steps"];
+const DEPLOY_BUILD_KEYS = ["name", "needs", "runs-on", "timeout-minutes", "permissions", "steps"];
+// REQ-3-CI-01 « à chaque push et pull request »: no branch, path or type filter.
+const CI_TRIGGERS = ["  push:", "  pull_request:"];
+
+/** A step as comparable lines: no comment, no name, first line as a plain key. */
+const stepBody = (st) => st.filter(meaningful)
+  .map((l, i) => (i === 0 ? l.replace(/^ {6}- /, " ".repeat(8)) : l).replace(/\s+$/, ""))
+  .filter((l) => !/^ {8}name:/.test(l));
+
+/** `key: value` pairs of a mapping block's direct children. */
+const mapping = (lines, indent) => (lines ?? []).slice(1).filter(meaningful)
+  .filter((l) => indentOf(l) === indent)
+  .map((l) => l.trim());
+
+function ciParityProblems(ciText, deployText) {
+  const bad = [];
+  const ciJob = jobs(ciText)["deploy-build"];
+  const deployJob = jobs(deployText).build;
+  if (!ciJob) return ["ci.yml has no deploy-build job"];
+  if (!deployJob) return ["deploy.yml has no build job"];
+
+  // Job shape: nothing that could skip it, soften it, hand it an identity, or
+  // run one job under conditions the other does not have.
+  const jobKeys = (job) => job.slice(1).filter((l) => meaningful(l) && indentOf(l) === 4).map((l) => l.trim().split(":")[0]);
+  if (jobKeys(ciJob).join(",") !== CI_JOB_KEYS.join(",")) bad.push(`deploy-build keys: ${jobKeys(ciJob).join(",")}`);
+  if (jobKeys(deployJob).join(",") !== DEPLOY_BUILD_KEYS.join(",")) bad.push(`deploy.yml build keys: ${jobKeys(deployJob).join(",")}`);
+  const scalar = (job, key) => job.find((l) => l.startsWith(`    ${key}:`))?.trim();
+  for (const key of ["runs-on", "timeout-minutes"]) {
+    if (scalar(ciJob, key) !== scalar(deployJob, key)) bad.push(`${key}: ci '${scalar(ciJob, key)}' vs deploy '${scalar(deployJob, key)}'`);
+  }
+  const perms = (job) => mapping(block(job, "permissions", 4), 6).join(",");
+  if (perms(ciJob) !== "contents: read" || perms(deployJob) !== "contents: read") {
+    bad.push(`permissions: ci '${perms(ciJob)}' vs deploy '${perms(deployJob)}'`);
+  }
+  for (const l of ciJob) {
+    if (!meaningful(l)) continue;
+    if (/^\s*environment:/.test(l)) bad.push("deploy-build declares an environment");
+    if (/id-token/.test(l)) bad.push("deploy-build mentions id-token");
+    if (/upload-artifact|google-github-actions\/auth|secrets\./.test(l)) bad.push(`deploy-build: ${l.trim()}`);
+  }
+  const ciLines = ciText.split("\n");
+  if (block(ciLines, "env", 0)) bad.push("ci.yml has a workflow-level env");
+  if (block(ciLines, "defaults", 0)) bad.push("ci.yml has workflow-level defaults");
+  if (block(deployText.split("\n"), "defaults", 0)) bad.push("deploy.yml has workflow-level defaults");
+  if (ciLines.some((l) => meaningful(l) && /id-token|write-all/.test(l))) bad.push("ci.yml grants id-token or write-all");
+  const triggers = (block(ciLines, "on", 0) ?? []).slice(1).filter(meaningful).map((l) => l.replace(/\s+$/, ""));
+  if (triggers.join("|") !== CI_TRIGGERS.join("|")) bad.push(`ci.yml triggers: ${triggers.map((l) => l.trim()).join(" ")}`);
+
+  // Job env: deploy.yml's workflow env names, minus the environment (the build
+  // stage needs none since v3.3), with the values a staging expand needs.
+  const deployEnvKeys = mapping(block(deployText.split("\n"), "env", 0), 2).map((l) => l.split(":")[0]);
+  const expectedKeys = deployEnvKeys.filter((k) => k !== "PHARMAPP_DEPLOY_ENVIRONMENT");
+  const ciEnv = mapping(block(ciJob, "env", 4), 6);
+  const want = [`PROJECT: ${PROFILES.staging.projectId}`, "PHASE: expand", "PHARMAPP_DEPLOY_SHA: ${{ github.sha }}"];
+  if (ciEnv.map((l) => l.split(":")[0]).join(",") !== expectedKeys.join(",")) {
+    bad.push(`job env names ${ciEnv.map((l) => l.split(":")[0])} vs deploy.yml ${expectedKeys}`);
+  }
+  if (ciEnv.join("\n") !== want.join("\n")) bad.push(`job env: ${ciEnv.join(" | ")}`);
+
+  // Steps: the same, in the same order, line for line. Only deploy.yml's LAST
+  // step is set aside, and only if it is the upload (an earlier step merely
+  // NAMED like it is compared like any other; re-review CI-01, remark 1).
+  const allDeploySteps = steps(deployJob);
+  const uploadLast = (allDeploySteps.at(-1) ?? []).some((l) => /^\s*uses: actions\/upload-artifact@/.test(l));
+  if (!uploadLast) bad.push("deploy.yml build does not end with its upload step");
+  const deploySteps = (uploadLast ? allDeploySteps.slice(0, -1) : allDeploySteps)
+    .map((st) => stepBody(st).filter((l) => !DEPLOY_ONLY_LINES.has(l.trim())));
+  const ciSteps = steps(ciJob).map(stepBody);
+  if (ciSteps.length !== deploySteps.length) bad.push(`steps: ci ${ciSteps.length} vs deploy ${deploySteps.length}`);
+  for (let i = 0; i < Math.max(ciSteps.length, deploySteps.length); i += 1) {
+    const a = ciSteps[i] ?? [];
+    const b = deploySteps[i] ?? [];
+    const n = Math.max(a.length, b.length);
+    for (let k = 0; k < n; k += 1) {
+      if (a[k] !== b[k]) { bad.push(`step ${i + 1}, line ${k + 1}: ci '${a[k]?.trim()}' vs deploy '${b[k]?.trim()}'`); break; }
+    }
+  }
+  // The comparison would also pass if both lost these: pin them positively.
+  const flat = ciSteps.flat().map((l) => l.trim());
+  for (const needle of [
+    'FLUTTER_VERSION: "3.35.3"', 'FLUTTER_SHA256: "791550652e29a9588815c0e3aac7cf7cd1d1d5d6a1f1631d46cb146e8a2e1a1d"',
+    'echo "$FLUTTER_SHA256  $RUNNER_TEMP/$archive" | sha256sum -c -', 'node-version: "22"', 'java-version: "21"',
+    "persist-credentials: false", 'run: npm run deploy -- "$PHASE" --project="$PROJECT" --stage=build',
+  ]) {
+    if (!flat.includes(needle)) bad.push(`deploy-build lacks: ${needle}`);
+  }
+  if (flat.some((l) => /^(?:cache|cache-dependency-path):/.test(l))) bad.push("deploy-build uses a cache");
+  return bad;
+}
+
+describe("REQ-3-CI-01 — ci.yml deploy-build mirrors deploy.yml build", () => {
+  test("the real files are in parity", () => assert.deepEqual(ciParityProblems(REAL_CI, REAL), []));
+
+  test("every action of ci.yml is pinned by full SHA, and no checkout keeps a token", () => {
+    assert.deepEqual(PROBLEMS["every action is pinned by full SHA (GHA-01)"](REAL_CI), []);
+    assert.deepEqual(PROBLEMS["no checkout leaves a token in .git/config"](jobs(REAL_CI)["deploy-build"].join("\n")), []);
+  });
+});
+
+describe("REQ-3-CI-01 — the parity check bites (planted divergences)", () => {
+  const marker = "\n  deploy-build:\n";
+  /** Replaces `from` inside ci.yml's deploy-build job only. */
+  const ci = (from, to) => {
+    const at = REAL_CI.indexOf(marker);
+    assert.ok(at >= 0, "deploy-build job missing");
+    const head = REAL_CI.slice(0, at);
+    const job = REAL_CI.slice(at);
+    assert.ok(job.includes(from), `probe anchor missing in deploy-build: ${from}`);
+    return [head + job.replace(from, to), REAL];
+  };
+  /** Replaces `from` inside deploy.yml's build job only. */
+  const dep = (from, to) => {
+    const start = REAL.indexOf("\n  build:\n");
+    const end = REAL.indexOf("\n  deploy:\n");
+    const job = REAL.slice(start, end);
+    assert.ok(job.includes(from), `probe anchor missing in deploy.yml build: ${from}`);
+    return [REAL_CI, REAL.slice(0, start) + job.replace(from, to) + REAL.slice(end)];
+  };
+  /** The same replacement in BOTH jobs: only the positive pins can see it. */
+  const both = (from, to) => [ci(from, to)[0], dep(from, to)[1]];
+  /** Whole-file replacements, for workflow-level keys. */
+  const ciTop = (from, to) => {
+    assert.ok(REAL_CI.includes(from), `probe anchor missing in ci.yml: ${from}`);
+    return [REAL_CI.replace(from, to), REAL];
+  };
+  const depTop = (from, to) => {
+    assert.ok(REAL.includes(from), `probe anchor missing in deploy.yml: ${from}`);
+    return [REAL_CI, REAL.replace(from, to)];
+  };
+  const DEPLOY_SENDER = "          PHARMAPP_PROD_ADMIN_SENDER_ID: ${{ vars.PHARMAPP_PROD_ADMIN_SENDER_ID }}\n";
+  const CHECKSUM = '          echo "$FLUTTER_SHA256  $RUNNER_TEMP/$archive" | sha256sum -c -\n';
+  // [label, [ci.yml text, deploy.yml text], message(s) the INTENDED check must
+  // report]. Non-empty is not enough (architect review CI-01, hollow tests):
+  // each variant names the check it proves.
+  const cases = [
+    // Step-by-step comparison.
+    ["Flutter version (ci side)", ci('FLUTTER_VERSION: "3.35.3"', 'FLUTTER_VERSION: "3.35.4"'), `ci 'FLUTTER_VERSION: "3.35.4"'`],
+    ["Flutter checksum (ci side)", ci('FLUTTER_SHA256: "79155', 'FLUTTER_SHA256: "89155'), `ci 'FLUTTER_SHA256: "8915`],
+    ["Flutter version (deploy side)", dep('FLUTTER_VERSION: "3.35.3"', 'FLUTTER_VERSION: "3.36.0"'), `deploy 'FLUTTER_VERSION: "3.36.0"'`],
+    ["Flutter checksum check removed (ci side)", ci(CHECKSUM, ""), [`deploy 'echo "$FLUTTER_SHA256`, 'deploy-build lacks: echo "$FLUTTER_SHA256']],
+    ["Flutter step skipped by a condition", ci("      - name: Flutter SDK, pinned by version and checksum (REQ-3-GHA-01)\n",
+      "      - name: Flutter SDK, pinned by version and checksum (REQ-3-GHA-01)\n        if: github.event_name == 'push'\n"), "ci 'if: github.event_name == 'push''"],
+    ["deploy.yml Flutter condition changed", dep("if: inputs.phase == 'expand'", "if: inputs.phase != 'preflight'"), "deploy 'if: inputs.phase != 'preflight''"],
+    ["Node version", ci('node-version: "22"', 'node-version: "20"'), `ci 'node-version: "20"'`],
+    ["Node cache (ci side)", ci('node-version: "22"\n', 'node-version: "22"\n          cache: npm\n'), ["ci 'cache: npm'", "deploy-build uses a cache"]],
+    ["Java version", ci('java-version: "21"', 'java-version: "17"'), `ci 'java-version: "17"'`],
+    ["Java distribution", ci("distribution: temurin", "distribution: zulu"), "ci 'distribution: zulu'"],
+    ["action pin", ci("actions/setup-java@d7793b545071e98d581d3bf084a51c3213318a07", "actions/setup-java@v4"), "ci 'uses: actions/setup-java@v4"],
+    ["build command", ci('run: npm run deploy -- "$PHASE" --project="$PROJECT" --stage=build', 'run: npm run deploy -- preflight --project="$PROJECT" --stage=build'),
+      "ci 'run: npm run deploy -- preflight"],
+    ["build command (deploy side)", dep('--project="$PROJECT" --stage=build', '--project="$PROJECT" --stage=build --verbose'), "--stage=build --verbose'"],
+    ["web variable dropped (ci side)", ci(DEPLOY_SENDER, ""), "deploy 'PHARMAPP_PROD_ADMIN_SENDER_ID: ${{ vars.PHARMAPP_PROD_ADMIN_SENDER_ID }}'"],
+    ["web variable re-sourced", ci("${{ vars.PHARMAPP_STAGING_APP_API_KEY }}", "${{ vars.PHARMAPP_PROD_APP_API_KEY }}"),
+      "ci 'PHARMAPP_STAGING_APP_API_KEY: ${{ vars.PHARMAPP_PROD_APP_API_KEY }}'"],
+    ["web variable added on deploy side only", dep(DEPLOY_SENDER, DEPLOY_SENDER + "          PHARMAPP_EXTRA: ${{ vars.PHARMAPP_EXTRA }}\n"), "deploy 'PHARMAPP_EXTRA: ${{ vars.PHARMAPP_EXTRA }}'"],
+    ["checkout of another ref", ci("          persist-credentials: false\n", "          ref: main\n          persist-credentials: false\n"), "ci 'ref: main'"],
+    ["artefact published", ci('        run: npm run deploy -- "$PHASE" --project="$PROJECT" --stage=build\n',
+      '        run: npm run deploy -- "$PHASE" --project="$PROJECT" --stage=build\n\n      - name: Upload\n        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2\n        with:\n          name: x\n          path: .deploy/\n'),
+      ["deploy-build: uses: actions/upload-artifact@", "steps: ci 6 vs deploy 5"]],
+    ["a secret reaches the job", ci(DEPLOY_SENDER, DEPLOY_SENDER + "          PHARMAPP_X: ${{ secrets.PHARMAPP_X }}\n"), "deploy-build: PHARMAPP_X: ${{ secrets.PHARMAPP_X }}"],
+    // Positive pins: the same loss on both sides passes the comparison.
+    ["both sides lose the checksum check", both(CHECKSUM, ""), 'deploy-build lacks: echo "$FLUTTER_SHA256  $RUNNER_TEMP/$archive" | sha256sum -c -'],
+    ["both sides move Flutter", both('FLUTTER_VERSION: "3.35.3"', 'FLUTTER_VERSION: "3.36.0"'), 'deploy-build lacks: FLUTTER_VERSION: "3.35.3"'],
+    ["both sides lose persist-credentials", both("          persist-credentials: false\n", ""), "deploy-build lacks: persist-credentials: false"],
+    ["both sides add a cache", both('node-version: "22"\n', 'node-version: "22"\n          cache: npm\n'), "deploy-build uses a cache"],
+    ["checkout keeps its token (ci side)", ci("        with:\n          persist-credentials: false\n", ""), "deploy-build lacks: persist-credentials: false"],
+    // Job env.
+    ["phase", ci("      PHASE: expand", "      PHASE: preflight"), "job env: PROJECT: mediexchange-staging | PHASE: preflight"],
+    ["project", ci("      PROJECT: mediexchange-staging", "      PROJECT: demo-pharmapp"), "job env: PROJECT: demo-pharmapp"],
+    ["tested SHA source", ci("PHARMAPP_DEPLOY_SHA: ${{ github.sha }}", "PHARMAPP_DEPLOY_SHA: ${{ github.event.pull_request.head.sha }}"),
+      "PHARMAPP_DEPLOY_SHA: ${{ github.event.pull_request.head.sha }}"],
+    ["deploy.yml workflow env gains a variable", depTop("\n  PHARMAPP_DEPLOY_SHA: ${{ inputs.sha }}\n", "\n  PHARMAPP_DEPLOY_SHA: ${{ inputs.sha }}\n  PHARMAPP_EXTRA_INPUT: x\n"),
+      "job env names"],
+    // Job shape, ci side.
+    ["id-token on the job", ci("    permissions:\n      contents: read\n", "    permissions:\n      contents: read\n      id-token: write\n"),
+      ["deploy-build mentions id-token", "permissions: ci 'contents: read,id-token: write'"]],
+    ["contents: write on the job", ci("    permissions:\n      contents: read\n", "    permissions:\n      contents: write\n"), "permissions: ci 'contents: write'"],
+    ["environment", ci("    timeout-minutes: 90\n", "    timeout-minutes: 90\n    environment: staging\n"),
+      ["deploy-build declares an environment", "deploy-build keys: name,runs-on,timeout-minutes,environment"]],
+    ["non-blocking job", ci("    timeout-minutes: 90\n", "    timeout-minutes: 90\n    continue-on-error: true\n"), "deploy-build keys: name,runs-on,timeout-minutes,continue-on-error"],
+    ["job-level condition", ci("    runs-on: ubuntu-latest\n", "    if: github.event_name == 'push'\n    runs-on: ubuntu-latest\n"), "deploy-build keys: name,if,runs-on"],
+    ["runner", ci("    runs-on: ubuntu-latest\n", "    runs-on: ubuntu-22.04\n"), "runs-on: ci 'runs-on: ubuntu-22.04'"],
+    ["timeout (ci side)", ci("    timeout-minutes: 90\n", "    timeout-minutes: 1\n"), "timeout-minutes: ci 'timeout-minutes: 1'"],
+    ["job renamed", ci("  deploy-build:\n    name: deploy-build", "  deploy-build-x:\n    name: deploy-build"), "ci.yml has no deploy-build job"],
+    ["deploy.yml build job renamed", depTop("\n  build:\n    name: build\n", "\n  build-x:\n    name: build\n"), "deploy.yml has no build job"],
+    ["a deploy.yml step named like the upload, before the build", dep("      - name: Build stage (no identity)\n",
+      '      - name: Upload the build artefact\n        run: echo "NODE_OPTIONS=--max-old-space-size=256" >> "$GITHUB_ENV"\n\n      - name: Build stage (no identity)\n'),
+      "steps: ci 5 vs deploy 6"],
+    ["deploy.yml build no longer ends with the upload", dep("        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2\n", "        run: echo no-upload\n"),
+      "deploy.yml build does not end with its upload step"],
+    // Job shape, deploy side (architect review CI-01, MAJEUR-1).
+    ["deploy.yml build gains a job env", dep("    timeout-minutes: 90\n", "    timeout-minutes: 90\n    env:\n      NODE_OPTIONS: --max-old-space-size=256\n"),
+      "deploy.yml build keys: name,needs,runs-on,timeout-minutes,env,permissions,steps"],
+    ["deploy.yml build gains a container", dep("    timeout-minutes: 90\n", "    timeout-minutes: 90\n    container: node:20\n"),
+      "deploy.yml build keys: name,needs,runs-on,timeout-minutes,container,permissions,steps"],
+    ["deploy.yml build gains defaults", dep("    timeout-minutes: 90\n", "    timeout-minutes: 90\n    defaults:\n      run:\n        shell: bash -x {0}\n"),
+      "deploy.yml build keys: name,needs,runs-on,timeout-minutes,defaults,permissions,steps"],
+    ["timeout (deploy side)", dep("    timeout-minutes: 90\n", "    timeout-minutes: 60\n"), "timeout-minutes: ci 'timeout-minutes: 90' vs deploy 'timeout-minutes: 60'"],
+    ["deploy.yml build permissions widened", dep("    permissions:\n      contents: read\n", "    permissions:\n      contents: read\n      actions: read\n"),
+      "permissions: ci 'contents: read' vs deploy 'contents: read,actions: read'"],
+    // Workflow level.
+    ["ci.yml workflow-level env", ciTop("permissions:\n  contents: read\n", "permissions:\n  contents: read\n\nenv:\n  GOOGLE_APPLICATION_CREDENTIALS: /tmp/x.json\n"),
+      "ci.yml has a workflow-level env"],
+    ["ci.yml workflow-level id-token", ciTop("permissions:\n  contents: read\n", "permissions:\n  contents: read\n  id-token: write\n"), "ci.yml grants id-token or write-all"],
+    ["ci.yml workflow-level defaults", ciTop("\njobs:\n", "\ndefaults:\n  run:\n    shell: bash -x {0}\n\njobs:\n"), "ci.yml has workflow-level defaults"],
+    ["deploy.yml workflow-level defaults", depTop("\njobs:\n", "\ndefaults:\n  run:\n    working-directory: functions\n\njobs:\n"), "deploy.yml has workflow-level defaults"],
+    ["ci.yml no longer runs on pull requests", ciTop("on:\n  push:\n  pull_request:\n", "on:\n  push:\n    branches: [main]\n"), "ci.yml triggers: push: branches: [main]"],
+    ["ci.yml pull requests filtered out", ciTop("  pull_request:\n", "  pull_request:\n    paths-ignore: ['**']\n"), "ci.yml triggers: push: pull_request: paths-ignore: ['**']"],
+  ];
+
+  for (const [label, [ciText, deployText], expected] of cases) {
+    test(`planted: ${label}`, () => {
+      assert.notEqual(ciText + deployText, REAL_CI + REAL, "the probe changed nothing");
+      const problems = ciParityProblems(ciText, deployText);
+      for (const needle of [expected].flat()) {
+        assert.ok(problems.some((p) => p.includes(needle)), `expected '${needle}' among ${JSON.stringify(problems)}`);
+      }
+    });
   }
 });
