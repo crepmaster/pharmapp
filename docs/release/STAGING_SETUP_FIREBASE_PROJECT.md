@@ -137,15 +137,21 @@ section 2.2.
 
   | Champ | Type | Valeur | Lu par |
   |---|---|---|---|
-  | `role` | string | `super_admin` (admin pays : `admin`) | callables admin, panel |
-  | `isActive` | **boolean** | `true` (pas la chaîne `"true"`) | Rules `isActiveAdmin`, callables, panel |
+  | `role` | string | `super_admin` (admin pays : `admin`) | Rules `isSuperAdmin`, callables admin, panel |
+  | `isActive` | **boolean** | `true` (pas la chaîne `"true"`) | Rules `isActiveAdmin`, la plupart des callables, panel |
   | `permissions` | array de strings | super admin : `manage_pharmacies`, `manage_subscriptions`, `verify_payments`, `view_financials`, `manage_admins`, `system_settings` | Rules `isAdminFinancial`, callables |
-  | `countryScopes` | array de strings | codes pays ISO, ex. `GH`. **Obligatoire et non vide pour `admin`** (sinon refus) ; présent, éventuellement vide, pour `super_admin` | Rules `adminHasCountryScope`, callables |
+  | `countryScopes` | array de strings | codes pays ISO, ex. `GH`. **Obligatoire et non vide pour `admin`** (sinon refus) ; pour `super_admin`, absent ou vide est accepté | Rules `adminHasCountryScope`, callables |
   | `email` | string | e-mail du compte Auth | panel |
   | `displayName` | string | nom affiché | panel |
 
   Les listes de permissions par rôle sont dans
   `admin_panel/lib/models/admin_user.dart` (`AdminPermissions`).
+
+  ⚠️ **`isActive: false` ne retire pas les droits d'un `super_admin`.** La
+  règle `isSuperAdmin` de `firestore.rules` ne lit que `role`, et
+  `adminVerifyPharmacyLicense` comme `backfillLicenseGracePeriod` ne lisent
+  pas `isActive`. Pour retirer un super admin : supprimer son document
+  `admins/{uid}` (ou changer son `role`), puis son compte Auth.
 - Pharmacies test : créées via l'app mobile (utilise
   `createPharmacyRegistration` Sprint 2A.3, le canonical path).
 - Courier : créé via l'endpoint HTTP `createCourierUser` (pas un callable ;

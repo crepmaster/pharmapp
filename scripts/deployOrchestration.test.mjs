@@ -156,7 +156,8 @@ function harness({
       assert.equal(opts?.env, ISOLATED_ENV, "the Firebase CLI did not get the isolated environment");
       if (MUTATING_FIREBASE_COMMANDS.includes(args[0])) mutations.push(`firebase ${args.join(" ")}`);
       if (args[0] === "functions:delete") {
-        if (deleteEffect === "fail") return { ok: false, code: "FIREBASE_COMMAND_FAILED", message: "simulated failure" };
+        // COMMAND_FAILED: the code the real runner emits (deployRunner.mjs).
+        if (deleteEffect === "fail") return { ok: false, code: "COMMAND_FAILED", message: "simulated failure" };
         const i = inventory.findIndex((r) => r.id === args[1]);
         if (deleteEffect === "remove" && i >= 0) inventory.splice(i, 1);
         return { ok: true, stdout: "" };
@@ -833,7 +834,7 @@ describe("Lot H1 — the deletion loop of expand (REQ-3-DEL-01), staging allowed
     const h = harness({ inventory: [row("alpha"), row("beta"), retired()], deleteEffect: "fail" });
     await buildJob(h);
     const e = await deployRefusal(h);
-    assert.equal(e.code, "FIREBASE_COMMAND_FAILED");
+    assert.equal(e.code, "COMMAND_FAILED");
     assert.match(e.message, /delete createAdminUser/);
     assert.deepEqual(h.mutations, [DELETE]);
     assert.equal(h.isLocked(), false, "the refusal must release the lock it owns");

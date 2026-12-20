@@ -1,9 +1,11 @@
 /**
- * Lot H1 (step-4 contract, REQ-4-SEC-01) — `createAdminUser` is gone.
+ * Lot H1 (step-4 contract, REQ-4-SEC-01; the contract is still a draft,
+ * not yet in `main`) — `createAdminUser` is gone.
  *
  * The HTTP endpoint created an Auth user plus an `admins/{uid}` document
- * with `role: "super_admin"` for any anonymous POST: its authentication
- * check was a commented-out TODO. The fix removes the export, its handler
+ * for any anonymous POST, with the role the caller chose (`admin` by
+ * default, `super_admin` on request): its authentication check was a
+ * commented-out TODO. The fix removes the export, its handler
  * and the service method behind it, so no deployed code path can mint an
  * admin any more. The deployed copy is deleted by the deploy circuit
  * (`allowedDeletions` of the staging profile; the prod list follows
