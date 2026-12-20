@@ -1,11 +1,14 @@
 /**
  * deployRecette — the staging `recette` phase (step-3 contract, lot L5,
- * REQ-3-RECETTE-01/02).
+ * REQ-3-RECETTE-01/02, and REQ-3-RECETTE-04 since v3.4).
  *
  * Order, each step refusing before the next:
  *   0. clear the receipt of an earlier run: only a run that completes
  *      leaves one, so a failed run of the same SHA blocks `contract`;
  *   1. sign the three fixture accounts in (UID must equal the profile's);
+ *   1b. PRE-CHECK, read-only (REQ-3-RECETTE-04, v3.4): classify what is in
+ *      flight as the repair would, and check the fee of every accepted
+ *      trade; any refusal here comes before any business write;
  *   2. RESEED the accounts the repair depends on (Admin writes bounded to
  *      documents carrying the fixture marker): courier availability,
  *      subscription renewal, pharmacy wallet top-up of `available`;
@@ -130,6 +133,20 @@ export function classifyInFlight({ proposals, deliveries, uids }) {
     }
   }
   return ok({ cancel, rollForward });
+}
+
+/**
+ * Nothing is driven forward at a fee nobody reviewed: settling an accepted
+ * trade captures its courier fee. Applied to the roll-forward list of a
+ * classification, before any write that depends on it.
+ */
+export function checkReviewedFees({ rollForward, fixtures }) {
+  for (const item of rollForward) {
+    if (item.courierFee !== fixtures.courierFees[item.type]) {
+      return refuse("RECETTE_FEE_CHANGED", `Accepted ${item.type} ${item.proposalId} carries courier fee ${item.courierFee}, not the reviewed ${fixtures.courierFees[item.type]}; review the city fee (or settle it by hand), then rerun.`);
+    }
+  }
+  return ok();
 }
 
 const millis = (v) => v?.toMillis?.() ?? (v instanceof Date ? v.getTime() : (typeof v === "string" ? Date.parse(v) : NaN));
@@ -365,20 +382,26 @@ export async function runRecette({ profile, sha, proof, io, say, fail }) {
   }
   await checkpoint("three fixture accounts signed in");
 
+  // 1b. REQ-3-RECETTE-04 (v3.4): read what is in flight and refuse BEFORE
+  // any business write — reseed, callable or Admin write. Same classification
+  // and fee check as the repair below, nothing modified. Only the receipt
+  // clearing above and the checkpoints (staging proof document) come first.
+  const early = must(classifyInFlight({ ...(await read("in-flight", () => io.inFlight())), uids }));
+  must(checkReviewedFees({ rollForward: early.rollForward, fixtures }));
+  await checkpoint(`pre-check before any write: ${early.cancel.length} to cancel, ${early.rollForward.length} to complete`);
+
   // 2. accounts the repair depends on (no held funds, no stock touched)
   const accountWrites = await reseed("accounts");
   await checkpoint(`accounts: ${accountWrites} fixture writes`);
 
-  // 3. repair: an interrupted trade is driven to completion, never undone
+  // 3. repair: an interrupted trade is driven to completion, never undone.
+  // Classified again: something may have appeared since the pre-check (the
+  // residual window of REQ-3-RECETTE-04). The fee check comes before the
+  // cancels, so a refusal here calls no callable either.
   const plan = must(classifyInFlight({ ...(await read("in-flight", () => io.inFlight())), uids }));
+  must(checkReviewedFees({ rollForward: plan.rollForward, fixtures }));
   for (const item of plan.cancel) {
     await call("cancelExchangeProposal", item.role, { proposalId: item.proposalId, action: "cancel", reason: "recette repair" });
-  }
-  // Nothing is driven forward at a fee nobody reviewed: settling captures it.
-  for (const item of plan.rollForward) {
-    if (item.courierFee !== fixtures.courierFees[item.type]) {
-      fail({ code: "RECETTE_FEE_CHANGED", message: `Accepted ${item.type} ${item.proposalId} carries courier fee ${item.courierFee}, not the reviewed ${fixtures.courierFees[item.type]}; review the city fee (or settle it by hand), then rerun.` });
-    }
   }
   for (const item of plan.rollForward) {
     if (item.assign) await call("assignCourierToDelivery", "courier", { deliveryId: item.deliveryId });
