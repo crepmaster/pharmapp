@@ -1,0 +1,14 @@
+# Code owners: step-3 contract, lot L0 (docs/release/CONTRACT_STEP3_DEPLOY_GHA.md,
+# decisions D8, D9 and D15, annex B step 8).
+#
+# The whole repository belongs to @crepmaster, with no exception (D15): once
+# "Require review from Code Owners" is set on main, a pull request into main,
+# documentation included, cannot merge without André's approval. A pull
+# request André opens himself cannot be approved by him (contract A4 (b)):
+# pull requests are opened by paulerenee.
+#
+# No path is left without an owner on purpose. GitHub matches paths with
+# their case and Windows does not: an unowned "docs/Release/x.md" overwrote
+# the owned "docs/release/x.md" on a Windows checkout after a git pull
+# (reproduced on 20/12/2026). Any exception added here reopens that.
+* @crepmaster
