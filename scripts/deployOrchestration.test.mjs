@@ -332,16 +332,33 @@ describe("P1 — profile and run-context refusals happen before anything runs", 
     assert.deepEqual(h.calls, []);
   });
 
-  test("CI but another workflow → WRONG_WORKFLOW", async () => {
-    const h = harness({ env: { ...CI_STAGING, GITHUB_WORKFLOW_REF: "crepmaster/pharmapp/.github/workflows/ci.yml@refs/heads/main" } });
-    assert.equal((await refusal(["expand", STAGING, "--stage=build"], h)).code, "WRONG_WORKFLOW");
+  // The deploy stage keeps all three RUN-01 conditions; the build stage is
+  // exempt from the last two since v3.3 (tests in the REQ-3-CI-01 block).
+  test("deploy stage from another workflow → WRONG_WORKFLOW", async () => {
+    const h = harness({ env: { ...CI_STAGING, ...CREDS, GITHUB_WORKFLOW_REF: "crepmaster/pharmapp/.github/workflows/ci.yml@refs/heads/main" } });
+    assert.equal((await refusal(["expand", STAGING, "--stage=deploy"], h)).code, "WRONG_WORKFLOW");
     assert.deepEqual(h.calls, []);
   });
 
-  test("CI but environment of another profile → WRONG_ENVIRONMENT", async () => {
-    const h = harness({ env: { ...CI_STAGING, PHARMAPP_DEPLOY_ENVIRONMENT: "production" } });
-    assert.equal((await refusal(["expand", STAGING, "--stage=build"], h)).code, "WRONG_ENVIRONMENT");
+  test("deploy stage in the environment of another profile → WRONG_ENVIRONMENT", async () => {
+    const h = harness({ env: { ...CI_STAGING, ...CREDS, PHARMAPP_DEPLOY_ENVIRONMENT: "production" } });
+    assert.equal((await refusal(["expand", STAGING, "--stage=deploy"], h)).code, "WRONG_ENVIRONMENT");
     assert.deepEqual(h.calls, []);
+  });
+
+  test("deploy stage with no environment declared → WRONG_ENVIRONMENT", async () => {
+    const { PHARMAPP_DEPLOY_ENVIRONMENT: _omitted, ...noEnvironment } = CI_STAGING;
+    const h = harness({ env: { ...noEnvironment, ...CREDS } });
+    assert.equal((await refusal(["expand", STAGING, "--stage=deploy"], h)).code, "WRONG_ENVIRONMENT");
+    assert.deepEqual(h.calls, []);
+  });
+
+  test("build stage outside GitHub Actions → NOT_IN_CI (locally, only preflight)", async () => {
+    for (const GITHUB_ACTIONS of [undefined, "1", "TRUE"]) {
+      const h = harness({ env: { ...WEB_VARS, PHARMAPP_DEPLOY_SHA: SHA, ...(GITHUB_ACTIONS ? { GITHUB_ACTIONS } : {}) } });
+      assert.equal((await refusal(["expand", STAGING, "--stage=build"], h)).code, "NOT_IN_CI", String(GITHUB_ACTIONS));
+      assert.deepEqual(h.calls, []);
+    }
   });
 
   test("prod expand from the right workflow and environment → PHASE_NOT_ENABLED_FOR_PROFILE (D5)", async () => {
@@ -452,6 +469,119 @@ describe("P1 — stages (REQ-3-GHA-03/04): build without identity, deploy scrubb
         assert.ok(i > build, `'${c}' ran before the local build`);
       }
     }
+  });
+});
+
+// What ci.yml's deploy-build job hands the build stage (REQ-3-CI-01): another
+// workflow ref, NO declared environment, the tested commit as the SHA.
+const CI_YML = {
+  GITHUB_ACTIONS: "true",
+  GITHUB_WORKFLOW_REF: "crepmaster/pharmapp/.github/workflows/ci.yml@refs/pull/17/merge",
+  PHARMAPP_DEPLOY_SHA: SHA,
+};
+
+async function ciYmlBuild(h, env, phase = "expand") {
+  h.enterStage("build");
+  h.deps.env = env;
+  return runDeploy({ argv: [phase, STAGING, "--stage=build"], deps: h.deps });
+}
+
+async function ciYmlRefusal(h, env, phase = "expand") {
+  try {
+    await ciYmlBuild(h, env, phase);
+  } catch (e) {
+    if (e instanceof DeployRefusal) return e;
+    throw e;
+  }
+  assert.fail("expected the ci.yml build stage to refuse");
+}
+
+describe("REQ-3-CI-01 / RUN-01 exception (v3.3) — the build stage runs from ci.yml", () => {
+  // Since v3.3 deploy.yml's build ALSO passes RUN-01 through the exception, so
+  // the comparison below proves that nothing downstream reads the workflow ref
+  // or the declared environment; it does not compare with the pre-v3.3 path.
+  // The CI-mode assertions prove the run is treated as CI (CI gates, no local
+  // gates; the checkout check itself is proven by the DEPLOY_SHA_* tests): an
+  // exception returning `ci: false` would take the local path
+  // on both sides and keep the two call lists equal (architect review CI-01).
+  test("from ci.yml (pull request, branch push, fork), no environment: CI mode, the SAME calls and manifest as deploy.yml's build", async () => {
+    const reference = harness();
+    await buildJob(reference);
+    const referenceManifest = reference.written.get(path.join(STATE, "build", "manifest.json"));
+    for (const ref of [
+      CI_YML.GITHUB_WORKFLOW_REF,
+      "crepmaster/pharmapp/.github/workflows/ci.yml@refs/heads/chore/ci-deploy-build",
+      "someone/pharmapp/.github/workflows/ci.yml@refs/heads/main",
+    ]) {
+      const h = harness();
+      const r = await ciYmlBuild(h, { ...CI_YML, GITHUB_WORKFLOW_REF: ref, ...WEB_VARS });
+      assert.equal(r.stage, "build", ref);
+      assertSequence(h.stageCalls(), ["lock.read", ...CI_GATES, ...AFTER_LOCK, "flutter pharmapp_unified build web", "fs.write .deploy/build/manifest.json"]);
+      for (const local of ["git rev-parse --abbrev-ref HEAD", "git remote", "git ls-remote"]) {
+        assert.equal(h.calls.some((c) => c.startsWith(local)), false, `ci.yml build ran the local gate '${local}' (${ref})`);
+      }
+      assert.deepEqual(h.calls, reference.calls, `ci.yml build diverged from deploy.yml build (${ref})`);
+      assert.equal(h.written.get(path.join(STATE, "build", "manifest.json")), referenceManifest, ref);
+      for (const prefix of ["firebase ", "firestore.", "fetch ", "inspect.", "localEndpoints"]) {
+        assert.equal(h.calls.some((c) => c.startsWith(prefix)), false, `ci.yml build made a '${prefix}' call`);
+      }
+      assertNoMutation(h);
+    }
+  });
+
+  for (const key of ["ACTIONS_ID_TOKEN_REQUEST_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_URL", "GOOGLE_APPLICATION_CREDENTIALS"]) {
+    test(`from ci.yml, holding ${key} → BUILD_HAS_IDENTITY, nothing called`, async () => {
+      const h = harness();
+      assert.equal((await ciYmlRefusal(h, { ...CI_YML, ...WEB_VARS, [key]: "x" })).code, "BUILD_HAS_IDENTITY");
+      assert.deepEqual(h.stageCalls(), []);
+    });
+  }
+
+  test("from ci.yml without PHARMAPP_DEPLOY_SHA → DEPLOY_SHA_INVALID, before the lock", async () => {
+    const { PHARMAPP_DEPLOY_SHA: _omitted, ...noSha } = CI_YML;
+    const h = harness();
+    assert.equal((await ciYmlRefusal(h, { ...noSha, ...WEB_VARS })).code, "DEPLOY_SHA_INVALID");
+    assert.equal(h.calls.includes("lock.acquire"), false);
+    assertNoMutation(h);
+  });
+
+  test("from ci.yml with a SHA that is not the checkout → DEPLOY_SHA_MISMATCH", async () => {
+    const h = harness({ headSha: "b".repeat(40) });
+    assert.equal((await ciYmlRefusal(h, { ...CI_YML, ...WEB_VARS })).code, "DEPLOY_SHA_MISMATCH");
+    assertNoMutation(h);
+  });
+
+  test("from ci.yml without the repository variables (fork PR, residual 1) → WEB_CONFIG_MISSING, fail-closed", async () => {
+    const h = harness();
+    assert.equal((await ciYmlRefusal(h, { ...CI_YML })).code, "WEB_CONFIG_MISSING");
+    assert.equal(h.calls.includes("lock.acquire"), false);
+    assertNoMutation(h);
+  });
+
+  test("from ci.yml, the deploy stage stays refused → WRONG_WORKFLOW, nothing called", async () => {
+    const h = harness({ env: { ...CI_YML, ...WEB_VARS, ...CREDS, PHARMAPP_DEPLOY_ENVIRONMENT: "staging" } });
+    assert.equal((await refusal(["expand", STAGING, "--stage=deploy"], h)).code, "WRONG_WORKFLOW");
+    assert.deepEqual(h.calls, []);
+  });
+
+  test("from ci.yml, a build with no --stage → WRONG_WORKFLOW (the exception is the build stage only)", async () => {
+    const h = harness({ env: { ...CI_YML, ...WEB_VARS } });
+    assert.equal((await refusal(["expand", STAGING], h)).code, "WRONG_WORKFLOW");
+    assert.deepEqual(h.calls, []);
+  });
+
+  test("from ci.yml, prod expand build → PHASE_NOT_ENABLED_FOR_PROFILE (D5 still holds)", async () => {
+    const h = harness({ files: { "functions/.env.mediexchange": "# none\n" } });
+    h.enterStage("build");
+    h.deps.env = { ...CI_YML, ...WEB_VARS };
+    try {
+      await runDeploy({ argv: ["expand", "--project=mediexchange", "--stage=build"], deps: h.deps });
+      assert.fail("expected a refusal");
+    } catch (e) {
+      if (!(e instanceof DeployRefusal)) throw e;
+      assert.equal(e.code, "PHASE_NOT_ENABLED_FOR_PROFILE");
+    }
+    assert.deepEqual(h.stageCalls(), []);
   });
 });
 
