@@ -166,6 +166,8 @@ describe("profile invariants (L1)", () => {
     ["bcb5e7da356b09e12a2b4e933582c0a66c4c8dc7", "step-3 deployer L1-L9 (PR #11)"],
     ["81621720753e09af3a123d6e822828e25ce0dce7", "deploy-surface guard enforces the L9 exemption by text (PR #16)"],
     ["821742fe25efb96077188a5203cfd66a01dee2fa", "recette refuses before any business write, REQ-3-RECETTE-04 (PR #18)"],
+    ["2af034011b6c8b7cb91f49ae6bac3bb5554d5856", "createAdminUser retired, staging allowedDeletions, lot H1 (PR #22)"],
+    ["5a04ac9661a280f92654d96cec3ed094fe97e551", "rest of lot H1, tests and docs only: listed so the floor holds the whole lot (PR #22)"],
   ];
   test("MIN_DEPLOYER_SHA contains every deployment-guard fix (full history only)", (t) => {
     const git = (...a) => execFileSync("git", a, { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
