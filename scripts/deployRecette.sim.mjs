@@ -48,7 +48,7 @@ export function world(tweak = () => {}) {
   const w = {
     users: {}, profiles: {}, wallets: {}, lots: {}, inventory: [],
     proposals: new Map(), deliveries: new Map(), seq: 0,
-    calls: [], writes: [], progress: [], receipt: null, cleared: 0,
+    calls: [], writes: [], progress: [], receipt: null, cleared: 0, reseedCalls: 0,
     fees: { ...FX.courierFees }, signInFails: null,
     // Defects the recette must catch.
     settleAtOutbound: false, leakSellerHold: false, leakDeducted: false, skipReceivedLots: false,
@@ -282,6 +282,8 @@ export function io(w) {
     // Mirrors realDeps.recette.reseed: marker and role re-checked, `expect`
     // enforced, an `onlyIfBelow` write skipped if its field rose meanwhile.
     reseed: async (writes) => {
+      // Every invocation counts, even one whose writes all end up skipped.
+      w.reseedCalls += 1;
       if (w.beforeReseed) { const hook = w.beforeReseed; w.beforeReseed = null; hook(w); }
       const docs = writes.map((x) => clone(pathDoc(x.path)) ?? null);
       for (const x of reseedWritesToApply({ writes, docs, marker: FX.marker })) {

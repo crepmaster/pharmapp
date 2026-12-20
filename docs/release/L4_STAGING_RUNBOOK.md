@@ -183,6 +183,12 @@ Incertitudes non levées : le nom de la permission de `generateServiceIdentity` 
 | `RECETTE_REPAIR_NOT_SETTLED` | Une transaction réparée a fini annulée ou terminée au lieu d'être réglée | Inspecter la livraison et le ledger avant toute nouvelle recette |
 | `RECETTE_CALL_FAILED` | Callable refusé ; le message porte sa raison (par exemple acheteur sans fonds pour sa part de frais, licence) | Selon le message |
 
+**Depuis la v3.4 (REQ-3-RECETTE-04)**, une lecture préalable refuse **avant toute écriture métier** ce qui est **déjà en cours** : `RECETTE_FOREIGN_INFLIGHT`, `RECETTE_INCONSISTENT`, `RECETTE_REPAIR_UNSUPPORTED` (transaction de recette dont l'état ne se reprend pas), et `RECETTE_FEE_CHANGED` **pour une transaction déjà acceptée**. Quand elle passe, la sortie montre `✓ recette: pre-check before any write: X to cancel, Y to complete`. Restent refusés **après** des écritures métier :
+
+- **un frais de ville modifié alors que rien n'est en cours.** La recette ne lit pas `system_config` : elle ne voit le nouveau frais qu'après l'acceptation de la vente fraîche (`RECETTE_FEE_CHANGED`). À ce moment, le portefeuille acheteur a pu être complété, le lot vendeur est publié, les fonds de la vente sont déduits, et une transaction acceptée au nouveau frais reste en place. Elle bloque les recettes suivantes (refus avant écriture, cette fois) jusqu'à son règlement à la main ou la mise à jour relue de `courierFees`. D'où le point 3 de §G ;
+- une transaction apparue après la lecture préalable (résiduel du contrat, quelques secondes) ;
+- les refus qui suivent la réparation : `RECETTE_FUNDS_HELD`, `RECETTE_STOCK_RESERVED`, `RECETTE_REPAIR_NOT_SETTLED`, et ceux des ventes.
+
 
 ## F. Exécution du 06/12/2026 (André, Cloud Shell + interface GitHub)
 
@@ -221,3 +227,16 @@ Compte gcloud : `ebongueandre@gmail.com` (connexion `gcloud auth login` dans Clo
 3. Une première saisie de `PHARMAPP_STAGING_ADMIN_SENDER_ID` avait perdu son premier chiffre ; corrigée et relue.
 
 **Reste avant P2** : fusion dans `main` de la branche portant `deploy.yml` (la condition B1 n'accepte que `deploy.yml@refs/heads/main`), puis `MIN_DEPLOYER_SHA` posé sur `main` (le job `gate` refuse tant qu'il vaut `null`), puis le premier passage selon §E.
+
+## G. Contrôle des données avant la recette (REQ-3-DATA-01 : facultatif en staging, sauf le point 3)
+
+Lecture seule, par André, dans la console Firebase du projet `mediexchange-staging` (Firestore). En staging, ce contrôle est **facultatif** (REQ-3-DATA-01) : pour ce qui est déjà en cours, la garde est dans le code (REQ-3-RECETTE-04), et un refus ne coûte qu'un dispatch et une approbation. **Exception : le point 3 est obligatoire avant chaque recette** (REQ-3-DATA-01, v3.4) : le code ne le garde qu'après des écritures métier (§E). S'il est fait, consigner la date et le résultat de chaque point.
+
+Comptes de recette : pharmacies `demo-ordre-2026-09-28-seller` et `demo-ordre-2026-09-28-buyer`, coursier `demo-ordre-2026-09-28-courier`.
+
+1. **`exchange_proposals`** en `pending` ou `accepted` : aucune n'associe une pharmacie de recette à une pharmacie hors recette. Si une telle proposition existe, la rejeter ou l'annuler à la main avec le compte concerné (§E, `RECETTE_FOREIGN_INFLIGHT`).
+2. **`deliveries`** ni `delivered` ni `cancelled` : aucune ne concerne le coursier ou une pharmacie de recette sans proposition de recette acceptée.
+3. **Frais de livraison de la ville de recette** (`system_config/main`, `citiesByCountry.GH.<ville des pharmacies de recette>`) : `deliveryFee` = 20 (achat, 20 GHS) ; `exchangeFee` = 24, ou absent (le serveur prend alors 20 × 1,2 = 24 GHS pour l'échange, `resolveCourierFee`). Une autre valeur donne `RECETTE_FEE_CHANGED` après l'acceptation de la vente fraîche, fonds déduits (§E) : point **obligatoire** avant chaque recette.
+4. **Lots de recette** (`pharmacy_inventory`, marqueur `demoFixture`) : expiration à plus de 30 jours. Sinon `RECETTE_FIXTURE_EXPIRED` (§E).
+
+Avant les phases de données de la **prod** (étape 4), ce contrôle est **obligatoire** ; sa liste sera écrite dans le contrat de l'étape 4.

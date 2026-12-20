@@ -135,20 +135,6 @@ describe("L5 recette — repair of an interrupted run (REQ-3-RECETTE-02), real c
     assert.equal(w.receipt, null);
   });
 
-  test("a proposal with a non-fixture pharmacy blocks: no callable, no reseed, no trade", async () => {
-    const w = world((x) => x.proposals.set("foreign", { id: "foreign", status: "pending", fromPharmacyId: "someone-else",
-      toPharmacyId: U.seller, details: { type: "purchase" } }));
-    assert.equal((await refused(w)).code, "RECETTE_FOREIGN_INFLIGHT");
-    assert.deepEqual(w.calls, SIGN_INS);
-    assert.deepEqual(w.writes, []);
-  });
-
-  test("an open delivery of the fixture courier without an accepted fixture proposal blocks", async () => {
-    const w = world((x) => x.deliveries.set("orphan", { id: "orphan", status: "picked_up", courierId: U.courier }));
-    assert.equal((await refused(w)).code, "RECETTE_FOREIGN_INFLIGHT");
-    assert.deepEqual(w.writes, []);
-  });
-
   for (const field of ["held", "deducted"]) {
     test(`funds still ${field} after repair (another flow) block before any trade`, async () => {
       const w = world((x) => { x.wallets.buyer[field] = 500; });
@@ -387,15 +373,6 @@ describe("L5 recette — refusals of the trades themselves", () => {
     assert.equal(tradeCalls(w).length, 0);
   });
 
-  test("an accepted fixture trade whose delivery has a non-fixture courier blocks, untouched", async () => {
-    const w = world((x) => {
-      interrupted("purchase", 0)(x);
-      [...x.deliveries.values()][0].courierId = "someone-else";
-    });
-    assert.equal((await refused(w)).code, "RECETTE_FOREIGN_INFLIGHT");
-    assert.deepEqual(w.calls, SIGN_INS);
-  });
-
   test("recette passwords are redacted by value from anything printed (GHA-08)", () => {
     const env = { PHARMAPP_RECETTE_SELLER_PASSWORD: "s3cret-Seller!", PHARMAPP_RECETTE_SELLER_EMAIL: "x@example.test", OTHER: "s3cret-Other" };
     const out = redactSecrets("login failed for s3cret-Seller! (s3cret-Other)", recettePasswords(env));
@@ -408,6 +385,117 @@ describe("L5 recette — refusals of the trades themselves", () => {
     const w = world((x) => { x.settleAtOutbound = true; });
     assert.equal((await refused(w)).code, "RECETTE_EARLY_SETTLEMENT");
     assert.equal(w.receipt, null);
+  });
+});
+
+describe("REQ-3-RECETTE-04 / P15 — refusal before any business write (v3.4)", () => {
+  // Each scenario sits on a world that DOES need account writes (a buyer too
+  // poor for its fee share, an inactive courier), and each has a control: the
+  // same world without the refusal cause runs to the end and writes the
+  // accounts. Without the control, "nothing written" could merely mean
+  // "nothing needed writing": the three RECETTE_FOREIGN_INFLIGHT tests that
+  // stood in the describes above passed that way (staging run #9 wrote the
+  // buyer wallet, 84900 → 120000, before refusing) and are replaced here.
+  const needsAccountWrites = (x) => { x.wallets.buyer.available = 0; x.profiles.courier.isActive = false; };
+  const ACCOUNT_WRITES = [`wallets/${U.buyer}`, `couriers/${U.courier}`];
+  const foreignProposal = (from, to) => (x) => x.proposals.set("foreign", { id: "foreign", status: "pending",
+    fromPharmacyId: from, toPharmacyId: to, details: { type: "purchase" } });
+  // Two repairs pending: a cancel and a roll-forward, so the pre-check also
+  // has to come before the cancel callable.
+  const twoRepairs = (x) => { interrupted("exchange", -1)(x); interrupted("purchase", 3)(x); };
+  const CASES = [
+    { name: "pending proposal from a non-fixture pharmacy to the seller", code: "RECETTE_FOREIGN_INFLIGHT",
+      cause: foreignProposal("someone-else", U.seller), base: needsAccountWrites },
+    { name: "pending proposal from the buyer to a non-fixture pharmacy", code: "RECETTE_FOREIGN_INFLIGHT",
+      cause: foreignProposal(U.buyer, "someone-else"), base: needsAccountWrites },
+    { name: "open delivery of the fixture courier without a fixture proposal", code: "RECETTE_FOREIGN_INFLIGHT",
+      cause: (x) => x.deliveries.set("orphan", { id: "orphan", status: "picked_up", courierId: U.courier }), base: needsAccountWrites },
+    { name: "open delivery from a fixture pharmacy, other courier, no fixture proposal", code: "RECETTE_FOREIGN_INFLIGHT",
+      cause: (x) => x.deliveries.set("orphan", { id: "orphan", status: "pending", courierId: "someone-else", fromPharmacyId: U.seller }),
+      base: needsAccountWrites },
+    { name: "accepted fixture trade whose delivery has a non-fixture courier", code: "RECETTE_FOREIGN_INFLIGHT",
+      cause: (x) => { [...x.deliveries.values()][0].courierId = "someone-else"; },
+      base: (x) => { interrupted("purchase", 0)(x); needsAccountWrites(x); }, causeAfterBase: true },
+    { name: "accepted fixture trade whose delivery does not link back", code: "RECETTE_INCONSISTENT",
+      cause: (x) => { [...x.deliveries.values()][0].proposalId = "other"; },
+      base: (x) => { interrupted("purchase", 0)(x); needsAccountWrites(x); }, causeAfterBase: true },
+    { name: "accepted fixture trade whose delivery is cancelled", code: "RECETTE_INCONSISTENT",
+      cause: (x) => { [...x.deliveries.values()][0].status = "cancelled"; },
+      base: (x) => { interrupted("purchase", 0)(x); needsAccountWrites(x); }, causeAfterBase: true },
+    { name: "accepted fixture trade at a fee nobody reviewed, a pending fixture trade beside it", code: "RECETTE_FEE_CHANGED",
+      cause: (x) => { x.fees.purchase = 25; }, base: (x) => { twoRepairs(x); needsAccountWrites(x); } },
+    // Not one of the three cases the contract names: any classification
+    // refusal now comes before the writes, this one included.
+    { name: "accepted fixture trade of an unknown type", code: "RECETTE_REPAIR_UNSUPPORTED",
+      cause: (x) => { [...x.proposals.values()][0].details.type = "swap"; },
+      base: (x) => { interrupted("purchase", 0)(x); needsAccountWrites(x); }, causeAfterBase: true },
+  ];
+  const build = (c, withCause) => world((x) => {
+    if (withCause && !c.causeAfterBase) c.cause(x);
+    c.base(x);
+    if (withCause && c.causeAfterBase) c.cause(x);
+  });
+
+  for (const c of CASES) {
+    test(`${c.name} → ${c.code} before any write; control without the cause writes the accounts`, async () => {
+      const control = build(c, false);
+      await run(control);
+      assert.deepEqual(ACCOUNT_WRITES.filter((p) => !control.writes.includes(p)), [], "control: this world needs account writes");
+      assert.notEqual(control.receipt, null, "control: the recette runs to the end");
+
+      const w = build(c, true);
+      assert.equal((await refused(w)).code, c.code);
+      assert.deepEqual(w.calls, SIGN_INS, "nothing but the sign-ins: no reseed, no callable");
+      assert.equal(w.reseedCalls, 0, "the reseed was never invoked");
+      assert.deepEqual(w.writes, []);
+      assert.equal(w.progress.some((s) => s.startsWith("accounts:")), false);
+      assert.equal(w.cleared, 1, "the previous receipt is still cleared first");
+    });
+  }
+
+  test("residual: a foreign proposal appearing between the two reads is refused by the second read, after the account writes, before the cancel", async () => {
+    // A pending fixture exchange gives the repair a cancel to make: if the
+    // repair ran on the pre-check's plan instead of a second read, that
+    // cancel would be called before a later read refused (review P15, MINEUR 1).
+    const w = world((x) => {
+      interrupted("exchange", -1)(x);
+      needsAccountWrites(x);
+      x.beforeReseed = foreignProposal("someone-else", U.seller);
+    });
+    assert.equal((await refused(w)).code, "RECETTE_FOREIGN_INFLIGHT");
+    assert.deepEqual([...w.writes].sort(), [...ACCOUNT_WRITES].sort(), "the accounts were written before the second read");
+    assert.deepEqual(w.calls.filter((c) => !c.startsWith("reseed ")), SIGN_INS, "no callable, the cancel included");
+    assert.ok(w.progress.includes("pre-check before any write: 1 to cancel, 0 to complete"), "the first read passed");
+  });
+
+  test("residual: an accepted trade at an unreviewed fee appearing between the two reads is refused before any callable, the cancel included", async () => {
+    // The courier write is needed (inactive courier); the hook runs inside
+    // the reseed, after the pre-check passed on an idle world.
+    const w = world((x) => {
+      x.profiles.courier.isActive = false;
+      x.beforeReseed = (y) => { interrupted("exchange", -1)(y); y.fees.purchase = 25; interrupted("purchase", 0)(y); };
+    });
+    assert.equal((await refused(w)).code, "RECETTE_FEE_CHANGED");
+    assert.deepEqual(w.writes, [`couriers/${U.courier}`]);
+    assert.deepEqual(w.calls.filter((c) => !c.startsWith("reseed ")), SIGN_INS, "no cancel, no assign, no sandbox action");
+    assert.ok(w.progress.includes("pre-check before any write: 0 to cancel, 0 to complete"));
+  });
+
+  test("order: sign-ins, pre-check read and checkpoint, then the accounts reseed, then the second read and the repair", async () => {
+    const w = world((x) => { twoRepairs(x); needsAccountWrites(x); });
+    const base = io(w);
+    const log = [];
+    const traced = { ...base,
+      signIn: async (role) => { log.push(`signIn ${role}`); return base.signIn(role); },
+      inFlight: async () => { log.push("inFlight"); return base.inFlight(); },
+      reseed: async (writes) => { log.push("reseed"); return base.reseed(writes); },
+      call: async (name, token, data) => { log.push(name); return base.call(name, token, data); },
+      progress: async (data) => { log.push(`checkpoint ${data.step}`); return base.progress(data); },
+    };
+    await runRecette({ profile, sha: SHA, proof, io: traced, say: () => {}, fail });
+    assert.deepEqual(log.slice(0, 10), [...SIGN_INS, "checkpoint three fixture accounts signed in",
+      "inFlight", "checkpoint pre-check before any write: 1 to cancel, 1 to complete",
+      "reseed", "checkpoint accounts: 2 fixture writes", "inFlight", "cancelExchangeProposal"]);
   });
 });
 
