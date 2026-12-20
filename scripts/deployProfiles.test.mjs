@@ -135,9 +135,12 @@ describe("profile invariants (L1)", () => {
     assert.ok(!new RegExp(breToJs(String.raw`x\([0-9a-f]\{40\}\)`)).test("x" + "A".repeat(40)));
   });
 
-  // MIN_DEPLOYER_SHA must name a commit on main's first-parent line, or the
-  // gate refuses everything with a misleading "predates the floor". Needs the
-  // full history: skipped on a shallow checkout or without git.
+  // MIN_DEPLOYER_SHA must name a commit on main's first-parent line: a state
+  // main actually reached, like the SHAs the gate accepts. A floor unknown to
+  // the repository makes the gate refuse everything with a misleading
+  // "predates the floor". Needs the full history: skipped on a shallow
+  // checkout or without git (CI checks out shallow, so only a local run
+  // sees this).
   test("MIN_DEPLOYER_SHA is a first-parent commit of HEAD (full history only)", (t) => {
     const git = (...a) => execFileSync("git", a, { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
     try {
@@ -147,6 +150,34 @@ describe("profile invariants (L1)", () => {
     }
     git("cat-file", "-e", `${MIN_DEPLOYER_SHA}^{commit}`);
     assert.ok(git("rev-list", "--first-parent", "HEAD").split("\n").includes(MIN_DEPLOYER_SHA));
+  });
+
+  // REQ-3-PROMO-07: "raise it after every fix to a deployment guard". Each
+  // fix below must be contained in the floor, so that no SHA whose history
+  // lacks it can be deployed. Append a commit here when a guard is fixed,
+  // then raise the floor. Needs the full history, like the test above.
+  // Limits: the floor only looks at ancestry, so a revert of a fix made on
+  // top of the floor still deploys (REQ-3-RB-01 needs reverts to deploy).
+  // And this list is kept by hand: it catches a floor lowered below a listed
+  // fix and a mistyped SHA, not a guard fix nobody listed.
+  const GUARD_FIXES = [
+    ["bcb5e7da356b09e12a2b4e933582c0a66c4c8dc7", "step-3 deployer L1-L9 (PR #11)"],
+    ["81621720753e09af3a123d6e822828e25ce0dce7", "deploy-surface guard enforces the L9 exemption by text (PR #16)"],
+    ["821742fe25efb96077188a5203cfd66a01dee2fa", "recette refuses before any business write, REQ-3-RECETTE-04 (PR #18)"],
+  ];
+  test("MIN_DEPLOYER_SHA contains every deployment-guard fix (full history only)", (t) => {
+    const git = (...a) => execFileSync("git", a, { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+    try {
+      if (git("rev-parse", "--is-shallow-repository") !== "false") return t.skip("shallow checkout");
+    } catch {
+      return t.skip("git unavailable");
+    }
+    const contains = (ancestor) => {
+      try { git("merge-base", "--is-ancestor", ancestor, MIN_DEPLOYER_SHA); return true; } catch { return false; }
+    };
+    assert.ok(GUARD_FIXES.length > 0, "an empty list would check nothing");
+    const missing = GUARD_FIXES.filter(([sha]) => !contains(sha)).map(([sha, why]) => `${sha.slice(0, 8)} (${why})`);
+    assert.deepEqual(missing, [], "the floor predates these guard fixes");
   });
 
   test("checkProject refuses an unknown project and returns the profile otherwise", () => {
