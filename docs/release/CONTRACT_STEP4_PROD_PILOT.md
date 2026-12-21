@@ -1,9 +1,11 @@
 # Contrat — Étape 4 : sécurisation, remise à zéro et premier déploiement de la production (pilote Ghana, zone Madina)
 
-- **Statut** : **PROJET v0.1 — 20/12/2026, rédigé par l'agent, NON FIGÉ.** Aucune ligne de code, aucune ressource GCP ou GitHub, aucune écriture sur `mediexchange` sans gel d'André **et** go explicite distinct du gel. Exception possible : le lot H (§3.1), sur go séparé d'André, à cause de l'exposition constatée le 20/12 (§2.2).
+- **Statut** : **PROJET v0.3 — 20/12/2026, rédigé par l'agent, NON FIGÉ.** Aucune ligne de code, aucune ressource GCP ou GitHub, aucune écriture sur `mediexchange` sans gel d'André **et** go explicite distinct du gel. Exception possible : le lot H (§3.1), sur go séparé d'André, à cause de l'exposition constatée le 20/12 (§2.2).
 - **Historique** :
   - v0 (20/12) : premier projet. Revue d'architecte (agent Claude) : « gelable après corrections », 7 MAJEURS, 9 MINEURS, sans changement de structure.
   - v0.1 (20/12) : corrections de la revue ; traitement de chaque constat en annexe A ; report du lot H par André (D21).
+  - v0.2 (20/12) : intégration de la proposition SCS du 02/12/2026 (grille, fonctionnement, exclusions) : D19 amendée (à confirmer), D28 tranchée par les faits, D31 remplacée par D35, nouvelles décisions D34 à D39, questions à SCS, doute B10. Les montants SCS ne sont pas reproduits ici (dépôt public, D39).
+  - v0.3 (20/12) : réponses d'André : D21 (lot H lancé), D25 (B), D26, D27, D29, D32 (B, avec préchargement), D34, D35, D36 ; nouveaux lots Z (zones), A (annuaire préchargé), G (gratuité) et exigences du §4.9 ; écart sur le prix d'une course dans la zone (D19) ; décision D40 ; doutes B6 réécrit, B11, B12.
 - **Base** : `main` @ `1f6dc4fd` (fusion du lot `CODEOWNERS`, PR #20).
 - **Prolonge** : le contrat de l'étape 3 ([CONTRACT_STEP3_DEPLOY_GHA.md](CONTRACT_STEP3_DEPLOY_GHA.md), FIGÉ v3.6). Ses décisions D1 à D15 et ses exigences `REQ-3-*` restent en vigueur, sauf amendement écrit ici (§4.2, REQ-4-PROOF-01). ADR-002 aussi.
 - **Feuille de route** : 1 fusion ✅, 2 sécurité ADC ✅, 3 déploiement contrôlé (staging opérationnel, prod fermée), **4 ce contrat**, 5 facturation, 6 argent réel, 7 zones et transporteur par API.
@@ -15,8 +17,17 @@
 | D16 | Pilote financé, sur le projet de production `mediexchange`, pays Ghana. | 01/12 |
 | D17 | Les données de production actuelles peuvent être effacées : on repart d'une base vierge, après instantané. | 01/12 |
 | D18 | Le règlement des échanges physiques en production est un **prérequis** de cette étape. Le pilote ne s'ouvre pas en « achats seuls ». | 20/12 |
-| D19 | Accra fonctionne avec un **transporteur central** (SCS). Ses prix sont fixes : un prix intrazone, un prix interzone. Le cas intra ou interzone est connu à l'acceptation de la transaction ; aucun devis par API. | 20/12 |
+| D19 | Accra fonctionne avec un **transporteur central** (SCS), à prix fixes connus à l'acceptation de la transaction ; aucun devis par API. **Amendement proposé en v0.2, à confirmer par André** : la proposition SCS du 02/12/2026 ne distingue pas intrazone et interzone. Une course coûte un frais de **collecte** fixe par passage chez un vendeur, quel que soit le nombre d'articles, plus un frais de **dépôt** qui dépend de la **localité de destination**. L'origine n'entre pas dans le prix (§2.7-35). **Écart ouvert (v0.3)** : André comprend 40 GH₵ pour une course dans la même zone et 90 GH₵ entre deux zones ; le document écrit, pour une destination Madina, collecte 40 + dépôt 50 = 90, sans distinction de zone (« *Illustration for one separately chargeable pickup and one delivery* »). Les frais ne se figent pas avant une réponse écrite de SCS (question 0). | 20/12 |
 | D20 | Le pilote est **limité à la zone Madina** de la carte SCS. | 20/12 |
+| D21 | Lot H lancé : « autant clore le D21 tout de suite ». H0 et H2 par André, H1 par l'agent (branche locale `fix/retire-create-admin-user`, en revue). | 20/12 |
+| D25 | Option (B) : une ville « accra » avec un attribut de **zone** dès maintenant. Toutes les zones SCS peuvent être déclarées ; seule Madina est ouverte pendant le pilote. | 20/12 |
+| D26 | Licence **obligatoire** au Ghana. Vérification par l'admin contre la liste officielle. Prévoir plus tard une connexion à un registre officiel, ou une liste PDF de référence (lot A). | 20/12 |
+| D27 | André : `super_admin` valable pour tous les pays. Un **admin pays** pour le Ghana, nommé par André (identité consignée hors dépôt). | 20/12 |
+| D29 | Abonnement **gratuit** pendant le pilote. | 20/12 |
+| D32 | Option (B) : inscription discrète dès l'étape 4, sans transaction ; les pharmacies sont **préchargées** depuis la liste du Pharmacy Council (lot A). Argent et courses SCS à l'étape 6. | 20/12 |
+| D34 | Frais fondés sur la grille SCS, **tarif Madina** pour tout le pilote : un seul frais, au niveau de la ville. Montant sous réserve de l'écart du D19 (question 0 à SCS). | 20/12 |
+| D35 | Le coursier du pilote est SCS ; **le coursier fait avancer les statuts** ; **la réception est confirmée par la pharmacie destinataire**. Suppose que SCS accepte d'utiliser l'app (question 6 à SCS) ; à défaut, un opérateur de MedOak reporte les statuts. | 20/12 |
+| D36 | Le pilote ne traite que la zone Madina, au tarif Madina (sous réserve de la question 1 à SCS). | 20/12 |
 
 ## 2. État constaté (vérifié dans le code le 20/12/2026, sauf mention)
 
@@ -75,15 +86,25 @@
 32. Liste du Pharmacy Council « in good standing 2024 » : 3745 pharmacies ; 205 distinctes dont l'adresse cite un quartier de la zone Madina de SCS. Extraction conservée hors dépôt (dépôt public). La liste date de 2024 : le statut se renouvelle chaque année.
 33. Format des licences : la règle `^PC/[A-Z]{2,3}/[A-Z]{1,2}/[0-9]{3,5}[A-Z]?$` couvre les 3745 numéros. La règle stricte (région connue, type connu, 5 chiffres ou 4 chiffres + lettre) en couvre 3740 ; les 5 autres ressemblent à des coquilles de la liste.
 34. Licences en double : les 3746 lignes ont été regroupées par numéro de licence normalisé. Les 123 numéros présents deux fois le sont avec un nom **et** une adresse identiques ; **aucun** numéro n'apparaît avec deux adresses ou deux noms différents. Les succursales d'une même chaîne ont chacune leur licence (Ernest Chemists : 45 au niveau national). Ce résultat vaut pour la liste 2024 ; il sera refait sur la liste 2026.
+35. Grille SCS : proposition du 02/12/2026 adressée à MedOak Technologies Ltd, qui reprend l'« Accra Delivery Price List 2026 » (bureau de Weija) pour le pilote de janvier 2027. La proposition se dit non contraignante tant que l'accord de collaboration n'est pas signé. Document conservé hors dépôt. Contenu, pour la zone Madina :
+    - collecte : un montant unique par passage chez un vendeur, quel que soit le nombre d'articles ;
+    - dépôt : deux montants, l'un pour Madina, Haatso, Adenta et Oyarifa, l'autre, plus élevé, pour Adenta Frafraha et Oyibi ;
+    - les sept autres localités de la zone (Kisseman, Westland, Old Ashongman, Pantang, Abokobi, Ashiyie, Amrahia) **ne sont pas tarifées** : SCS les chiffre au cas par cas, avant la course ;
+    - tous les montants sont des cédis entiers ; les taxes sont « à confirmer » ;
+    - retours, livraisons infructueuses, attente et manutention spéciale sont facturés à part, montants non fixés ;
+    - aucun tarif d'aller-retour : un échange physique, qui fait deux trajets (A vers B, puis B vers A), coûte a priori deux collectes et deux dépôts.
+36. Croisement de la grille avec la liste du §2.7-32, d'après le texte des adresses (approximatif) : sur 205 pharmacies, 138 sont dans une localité au premier tarif de dépôt et 14 au second ; 45 sont dans une localité non tarifée (Abokobi 13, Amrahia 8, Pantang 8, Kisseman 5, Ashiyie 4, Old Ashongman 4, plus 3 adresses qui citent deux localités non tarifées) ; 8 adresses citent à la fois une localité tarifée et une non tarifée.
+37. Fonctionnement prévu par la proposition SCS : NoWasteMed transmet chaque course à SCS (API à évaluer, transmission manuelle convenue en attendant) ; SCS opère sur sa propre plateforme et la proposition ne prévoit **pas** que ses livreurs utilisent l'app ; le destinataire accuse réception ; MedOak règle SCS **chaque semaine** (mobile money ou virement), sur relevé de SCS. Exclus du service standard sauf accord écrit : chaîne du froid, médicaments contrôlés, injectables. SCS ne certifie ni la qualité ni la péremption des produits. Calendrier de SCS : confirmations en décembre 2026, lancement en janvier 2027, date exacte à convenir.
+38. Frais dans le code : `resolveCourierFee` donne **un seul** frais par ville et par type de transaction. Achat : `deliveryFee`. Échange : `exchangeFee`, à défaut `deliveryFee × 1.2`. À défaut des deux : 12 % du prix (`functions/src/lib/exchangePipeline.ts:615-643`). La pharmacie ne porte aucun attribut de localité : faire dépendre le frais de la destination demande du code. Côté produits, aucun filtre serveur sur la chaîne du froid, les médicaments contrôlés ou les injectables ; seul existe un champ client `coldChainRequired`, toujours `false` à la création (`pharmapp_unified/lib/models/medicine.dart:489`, `pharmapp_unified/lib/screens/pharmacy/inventory/create_custom_medicine_screen.dart:391`).
 
 ## 3. Périmètre
 
 ### 3.1 Lots
 
-- **H — Fermeture de `createAdminUser` (urgent, reporté par André le 20/12, D21).**
-  - **H0, par André, sans code** : retirer l'accès public au service Cloud Run `createadminuser` dans les deux projets (Console → Cloud Run → service → Sécurité → « Exiger l'authentification »). Réversible. Sur la prod, c'est une mutation IAM hors de la liste fermée du §3.3 de l'étape 3. **H0 prod est obligatoire avant l'instantané** (REQ-4-RESET-02), même si H reste reporté.
-  - **H1, code** : l'export `createAdminUser` est retiré de `functions/src/index.ts`, avec son gestionnaire HTTP. `allowedDeletions` reçoit `createAdminUser` pour les deux profils.
-  - **H2, recherche de traces, par André, avant la remise à zéro** : documents `admins` et comptes Auth inconnus ; modifications de `system_config` (`updatedByAdminId`, `updatedAt`) par un compte inconnu ; journaux Cloud Run des POST vers `createadminuser` sur 30 jours. Dans les deux projets.
+- **H — Fermeture de `createAdminUser` (urgent ; reporté puis lancé par André le 20/12, D21).**
+  - **H0, par André, sans code** : retirer l'accès public au service Cloud Run `createadminuser` dans les deux projets. Réversible. **Méthode vérifiée le 20/12 sur staging** : dans Cloud Shell, `gcloud run services remove-iam-policy-binding createadminuser --region=europe-west1 --project=<projet> --member=allUsers --role=roles/run.invoker`, puis contrôle d'un GET anonyme sur les trois adresses du service (`cloudfunctions.net` et deux `run.app`) : 403 attendu. La console (Sécurité → « Exiger l'authentification », puis « Supprimer l'accès de allUsers ») a laissé le droit `allUsers` en place : 405 pendant plus de 20 minutes. Avant le retrait, `allUsers` avait `roles/run.invoker` dans les deux projets (capture `get-iam-policy`). Fermé le 20/12 : staging à 22:32 UTC, prod à 22:39 UTC (403). Sur la prod, c'est une mutation IAM hors de la liste fermée du §3.3 de l'étape 3. **H0 prod est obligatoire avant l'instantané** (REQ-4-RESET-02), même si H reste reporté.
+  - **H1, code** : l'export `createAdminUser` est retiré de `functions/src/index.ts`, avec son gestionnaire HTTP et la méthode de service qui créait l'admin. `allowedDeletions` du profil **staging** reçoit `createAdminUser` ; la prod le reçoit avec la liste de REQ-4-DEL-01 (REQ-3-DEL-03 impose une liste prod vide en étape 3). La procédure de retour arrière staging saute les Functions supprimées. Première exécution réelle du chemin de suppression du circuit. **Ordre proposé (2e revue H1)** : fusion de H1, puis PR qui relève `MIN_DEPLOYER_SHA` au commit de fusion de H1 (et fait refuser par le job `gate` toute relance d'une exécution, `GITHUB_RUN_ATTEMPT` ≠ 1, car une relance relit l'ancien plancher), puis seulement le premier `expand` staging qui supprime. Motif : une Function supprimée puis recréée par un ancien SHA redevient publique (création = `invoker` public par défaut), alors qu'une mise à jour ne touche pas l'IAM. Aucun lancement de `deploy.yml` entre les deux fusions.
+  - **H2, recherche de traces, par André, avant la remise à zéro** : documents `admins` et comptes Auth inconnus ; modifications de `system_config` (`updatedByAdminId`, `updatedAt`) par un compte inconnu ; journaux Cloud Run des POST vers `createadminuser` sur 30 jours. Dans les deux projets. Empreinte d'un compte créé par l'endpoint : `permissions` = `["all"]` ou `["basic"]`, champ `fullName` (pas `displayName`), `subscriptionStatus: "pendingPayment"`, et probablement un document `wallets/{uid}`. Les GET/HEAD anonymes du 20/12 viennent de l'agent. **Compte inconnu trouvé** : supprimer `admins/{uid}`, puis `wallets/{uid}` et le compte Auth ; `isActive: false` ne suffit pas, la règle `isSuperAdmin` ne lit que `role` et deux callables (`adminVerifyPharmacyLicense`, `backfillLicenseGracePeriod`) ne lisent pas `isActive`.
 - **S — Surface HTTP prod** (REQ-4-SEC-01) : les sept endpoints du §2.2-12 sont retirés de `main` et ajoutés à `allowedDeletions` des deux profils ; le bouton « Create Test Admin » est retiré du panneau (REQ-4-SEC-02).
 - **L1 — Promotion et ouverture de la prod dans le circuit.**
   - Implémenter REQ-3-PROMO-02/04 et REQ-3-PROD-03, sans les assouplir.
@@ -97,14 +118,18 @@
 - **L4 — Demandes de médicament pendant le pilote** : désactivées côté serveur en prod, ou corrigées (D23).
 - **L4p — Infrastructure prod**, par André depuis Cloud Shell, selon un runbook à écrire sur le modèle de `L4_STAGING_RUNBOOK.md` (REQ-4-INFRA-*).
 - **L5 — Outils de données prod**, scripts relus, exécutés par André depuis Cloud Shell : inventaire en lecture seule, instantané, remise à zéro nominative, écriture de `system_config`, création des comptes admin (REQ-4-RESET-*, REQ-4-CONF-03, REQ-4-SEC-05). Fusionné **avant** les autres lots de code (§8).
-- **L6 — Paramètres du pilote** : licence Ghana, ville du pilote, compte coursier SCS, comptes admin, calendrier d'ouverture (REQ-4-PILOT-*).
+- **L6 — Paramètres du pilote** : licence Ghana, ville du pilote, frais (D34), compte coursier SCS (D35), pharmacies admises (D36), comptes admin, calendrier d'ouverture (D38) (REQ-4-PILOT-*).
+- **Z — Zones** (D25 B) : zones de la ville dans `system_config`, zone portée par chaque pharmacie et non modifiable par le client, garde serveur qui confine les transactions aux zones ouvertes (REQ-4-ZONE-*).
+- **A — Annuaire préchargé** (D32, D26, D40) : liste du Pharmacy Council chargée hors dépôt dans une collection réservée aux admins ; rattachement d'une inscription à sa ligne (REQ-4-DIR-*).
+- **G — Gratuité du pilote** (D29) : durée de l'essai fixée par la configuration du pays au lieu des 30 jours codés en dur (REQ-4-FREE-01).
 - **L7 — Cycle complet** : cycle staging de 5 phases sur le SHA candidat, puis `preflight`, `expand`, `contract`, `verify` prod, puis contrôle manuel prod sans argent.
 
 ### 3.2 Hors périmètre
 - Argent réel : clé Paystack live, versements, retraits réels (étape 6).
 - Facturation, dont la facture à l'acheteur demandée par l'Ordre (étape 5).
-- API du transporteur, zones et prix interzone (étape 7). Pendant le pilote Madina, toutes les livraisons sont intrazone.
-- Annuaire pré-rempli des pharmacies et activation par invitation (idée d'André du 20/12) : lot séparé, après cette étape.
+- API du transporteur, zones, et frais selon la localité de destination (étape 7, sauf si D34 retient l'option B). La grille SCS ne connaît pas d'interzone (§2.7-35).
+- Connexion automatique à un registre officiel des licences (D26) : lot séparé, si un tel registre est interrogeable. Non vérifié : qui le tient (les numéros PC/… sont délivrés par le Pharmacy Council ; la FDA du Ghana enregistre plutôt les produits) et s'il existe une interface.
+- Frais par zone ou par localité de destination (étape 7).
 - Gestion d'un groupe à plusieurs succursales sous un même compte.
 - Applications mobiles natives.
 
@@ -147,11 +172,11 @@
 
 ### 4.4 Configuration
 - `REQ-4-CONF-01` — `upsertCity` et `upsertCurrency` ne réécrivent que les champs qu'ils possèdent. `exchangeFee`, `minWithdrawalMinor` et tout champ inconnu sont conservés. Un test reproduit chaque effacement avant correction.
-- `REQ-4-CONF-02` — Précision des frais : si les prix SCS comportent des pesewas, aucun arrondi silencieux (D28). Sinon, frais entiers validés à l'écriture. Les frais de la ville du pilote sont **strictement positifs** : avec un frais nul, un échange s'accepte sans solde (`acceptExchangeProposal.ts:383-385`).
+- `REQ-4-CONF-02` — Précision des frais : la grille SCS est en cédis entiers (§2.7-35, D28) ; les frais sont des entiers, validés à l'écriture. Les frais de la ville du pilote sont **strictement positifs** : avec un frais nul, un échange s'accepte sans solde (`acceptExchangeProposal.ts:383-385`).
 - `REQ-4-CONF-03` — Le contenu de `system_config/main` prod est **figé par écrit avant l'écriture**, puis relu après :
   - pays : Ghana seul activé ;
   - devise : GHS ;
-  - ville du pilote selon D25, avec `deliveryFee` = prix intrazone SCS et `exchangeFee` = prix aller-retour SCS ;
+  - ville du pilote selon D25, avec `deliveryFee` et `exchangeFee` selon D34, calculés depuis la grille SCS (§2.7-35). `exchangeFee` est toujours explicite : s'il manquait, l'échange retomberait sur `deliveryFee × 1.2`, soit 60 % du coût de deux trajets sous D34 (A) ;
   - champs licence du Ghana selon D26 ;
   - aucun opérateur mobile money avec `enabled` et `supportsPayouts` à la fois (TD-MSISDN-AUDIT satisfait par construction) ;
   - plans d'abonnement selon D29.
@@ -198,11 +223,11 @@
 - `REQ-4-INFRA-04` — Accès public des Functions : seules les fonctions d'une liste écrite sont invocables par `allUsers` (callables, webhooks, `health`, inscription). La faisabilité d'un contrôle automatique en `verify` est à établir. À défaut, contrôle manuel consigné. Après H0, le 403 est recontrôlé après chaque déploiement staging, jusqu'au déploiement de H1.
 
 ### 4.7 Paramètres du pilote
-- `REQ-4-PILOT-01` — Le commerce est confiné à la zone Madina. Avec D25 option A, le refus `cross_city` existant suffit : il s'applique dans `createExchangeProposal`, `acceptExchangeProposal`, `assignCourierToDelivery`, `completeExchangeDelivery` et le pont des demandes (`functions/src/lib/tradeCurrencyGuard.ts:142`). À la vérification de la licence, l'admin contrôle que l'adresse est dans la zone, d'après la liste des quartiers SCS de la zone Madina.
-- `REQ-4-PILOT-02` — Coursier : selon D31.
+- `REQ-4-PILOT-01` — Le commerce est confiné à la zone Madina par REQ-4-ZONE-03 (D25 B). Le refus `cross_city` existant reste en place (`functions/src/lib/tradeCurrencyGuard.ts:142`) : toutes les pharmacies du pilote sont dans la ville « accra ». À la vérification de la licence, l'admin contrôle que l'adresse est dans la zone Madina, d'après la liste des quartiers SCS de la zone.
+- `REQ-4-PILOT-02` — Coursier : selon D35.
 - `REQ-4-PILOT-03` — **Aucun mouvement d'argent en prod avant l'étape 6.** Aucune recharge ne crédite (REQ-4-SEC-03), et les frais sont strictement positifs (REQ-4-CONF-02) : achats et échanges ne peuvent pas aboutir faute de solde. L'étape 4 ouvre au mieux l'inscription, la licence et l'inventaire (D32).
 - `REQ-4-PILOT-04` — Succursales : chaque succursale a son compte et sa licence (REQ-4-CONF-06). Le nom affiché permet de les distinguer : l'admin vérifie, à la validation de la licence, que le nom porte la localité quand l'enseigne compte plusieurs succursales (ex. « Ernest Chemists – Madina Zongo »).
-- `REQ-4-PILOT-05` — Calendrier de l'essai gratuit : selon D33.
+- `REQ-4-PILOT-05` — Gratuité pendant le pilote : selon D29 et REQ-4-FREE-01 (D33 devient sans objet).
 
 ### 4.8 Vérification et sortie
 - `REQ-4-VERIFY-01` — `verify` prod selon REQ-3-RECETTE-03 ; `build-info.json` public des deux sites prod = `{mediexchange, SHA promu, prod}`.
@@ -214,6 +239,16 @@
   - aucune recharge ne crée de document `payments`.
 
   Les comptes de test sont ensuite supprimés par l'outil de L5, et la suppression est consignée.
+
+### 4.9 Zones, annuaire et gratuité (lots Z, A, G)
+- `REQ-4-ZONE-01` — `system_config` déclare pour la ville « accra » (Ghana) une liste de zones : code, nom, quartiers, interrupteur `open`. Toutes les zones de la carte SCS peuvent y figurer ; seule `madina` est ouverte pendant le pilote. La liste des quartiers de Madina reprend le document SCS (13 quartiers, §2.7-35) ; l'ambiguïté Old Ashongman / Ashongman Estate est levée avec SCS avant l'écriture.
+- `REQ-4-ZONE-02` — Chaque pharmacie porte un `zoneCode`, posé **côté serveur** : à l'inscription depuis sa ligne d'annuaire (REQ-4-DIR-02), ou par l'admin à la vérification de la licence. Le client ne peut ni le poser ni le modifier, comme `cityCode` (`firestore.rules:213-222`) ; test sur émulateur. Le compte coursier SCS est rattaché à la ville, sans zone.
+- `REQ-4-ZONE-03` — Garde serveur, en échec fermé : création et acceptation de proposition, pont des demandes, affectation du coursier et règlement sont refusés si l'une des deux pharmacies n'a pas de `zoneCode`, ou si sa zone n'est pas ouverte. Même liste de points d'entrée que le refus `cross_city`. Tests : matrice zone ouverte / fermée / absente, des deux côtés.
+- `REQ-4-ZONE-04` — Les frais restent au niveau de la ville pendant le pilote (une seule zone ouverte, D34) : `resolveCourierFee` n'est pas modifié. Frais par zone ou par localité : étape 7.
+- `REQ-4-DIR-01` — La liste du Pharmacy Council (2026 si obtenue, sinon 2024 avec cette mention) est chargée par un script relu, lancé par André depuis Cloud Shell, à partir d'un fichier **hors dépôt**. Seules les pharmacies de la zone Madina sont chargées, après revue des adresses ambiguës (§2.7-36). Collection réservée aux admins : aucune lecture ni écriture client (test sur émulateur). Contenu : licence, nom, adresse, type, quartier, zone. Ni téléphone ni e-mail : la liste n'en porte pas.
+- `REQ-4-DIR-02` — Rattachement d'une inscription à sa ligne d'annuaire, selon D40. Le rattachement pose côté serveur la licence, le nom et la zone, et marque la ligne comme prise dans la même transaction ; une ligne déjà prise est refusée.
+- `REQ-4-DIR-03` — La correspondance avec l'annuaire est un indice, pas une preuve d'identité : la vérification de la licence par l'admin pays reste obligatoire (REQ-4-PILOT-04 compris).
+- `REQ-4-FREE-01` — L'essai démarré à la vérification de la licence prend sa durée, ou sa date de fin, dans la configuration du pays (`system_config`), au lieu des 30 jours codés en dur (`functions/src/lib/startTrialForPharmacy.ts:40`, aucun appelant ne passe de durée). Valeur absente : 30 jours, comportement actuel. Les invariants du Sprint 3 restent : un seul essai par pharmacie, jamais rallongé par une seconde vérification. Tests rouges avant, verts après.
 
 ## 5. Preuves d'acceptation
 
@@ -229,26 +264,45 @@
 | P4-8 | Remise à zéro | Inventaire récursif figé, H0 prod vérifié, exports comptés, décompte récursif à zéro, contrôles DATA-01 consignés. |
 | P4-9 | Prod | Runs `preflight`, `expand`, `contract`, `verify` prod verts (André, première tentative) ; `build-info.json` prod ; `system_config` relu = contenu figé ; REQ-4-SEC-05 ; REQ-4-SMOKE-01 ; nettoyage des comptes de test. |
 | P4-10 | Revue | Revue d'architecte de chaque lot de code et des valeurs de REQ-4-CONF-05 ; constats traités par écrit. |
+| P4-11 | Lots Z, A, G | Matrice de la garde de zone ; Rules sur émulateur pour `zoneCode` et pour l'annuaire ; rattachement concurrent de la même ligne (un seul gagnant) ; essai à durée configurée et invariants d'idempotence ; chargement de l'annuaire à blanc puis réel, décompte consigné. |
 
 ## 6. Décisions attendues d'André
 
 | ID | Question | Recommandation |
 |---|---|---|
-| D21 | Lot H : appliquer H0 tout de suite sur staging **et** sur prod, et lancer H1 avant le gel ? | Oui pour les deux. **20/12 : André reporte le point** (« finissons d'abord la config de staging et production, on revient ensuite sur ce point »). Conséquence écrite : l'exposition reste ouverte sur les deux projets jusqu'à H0 ou H1 ; tout déploiement staging d'ici là republie la fonction. H0 prod reste obligatoire avant l'instantané, H1 avant le premier `expand` prod. |
+| D21 | Lot H : appliquer H0 tout de suite sur staging **et** sur prod, et lancer H1 avant le gel ? | **Décidée le 20/12 → §1.** Historique : reporté par André le 20/12 (« finissons d'abord la config de staging et production, on revient ensuite sur ce point »), puis lancé le même jour. H0 prod reste obligatoire avant l'instantané ; aucun cycle staging avant la fusion de H1 (un déploiement pourrait rendre la fonction publique à nouveau, non vérifié). |
 | D22 | Emplacement de la preuve prod : (A) bucket pour les deux profils, (B) bucket pour la prod seule avec répétition en parallèle sur staging, (C) base Firestore nommée sous condition IAM ? | Vérifier d'abord (C) dans la documentation : c'est le seul qui ne change pas le code prouvé. À défaut, (B). (A) oblige à amender RECETTE-01/04 et à reprouver la recette. |
 | D23 | Demandes de médicament pendant le pilote : désactiver en prod, ou corriger les deux ponts ? | Désactiver côté serveur et masquer dans l'app ; corriger après le pilote. Le prédicat en échec fermé de SETTLE-02 s'applique dans les deux cas. |
 | D24 | Compte d'exécution dédié des Functions dès l'étape 4, ou défaut Google (Editor probable) accepté jusqu'à l'étape 6 ? | Dédié dès l'étape 4, staging compris (REQ-4-INFRA-02). Le rôle du compte prod est à constater d'abord (L4p). La forme exacte dans le code (nom commun aux deux projets) est à vérifier dans la documentation. |
-| D25 | Ville du pilote : (A) une ville « madina » dans `system_config` ; (B) une ville « accra » avec un attribut de zone dès maintenant ? | (A) : aucun code de zone, le refus `cross_city` confine le commerce. Coût : une migration serveur plus tard (`cityCode` figé côté client, trois clés de ville coexistent). |
-| D26 | Licence Ghana : licence obligatoire ? règle de format ? délai de grâce ? | Obligatoire ; règle tolérante du §2.7-33 ; vérification contre la liste 2026 du Council, à obtenir. Délai de grâce : à fixer. |
-| D27 | Comptes admin prod : André seul en `super_admin`, plus un admin Ghana nommé ? | À fixer par André : qui, avec quelle adresse, quel rôle. Les créer avec L5 (aucun autre créateur après H1). |
-| D28 | Frais non entiers | Dépend des prix SCS. |
-| D29 | Abonnement pendant le pilote : prix GHS, ou gratuit ? | À fixer par André. |
+| D25 | Ville du pilote : (A) une ville « madina » dans `system_config` ; (B) une ville « accra » avec un attribut de zone dès maintenant ? | **Décidée le 20/12 → §1.** Option (B), lot Z. |
+| D26 | Licence Ghana : licence obligatoire ? règle de format ? délai de grâce ? | **Décidée le 20/12 → §1.** Règle de format tolérante du §2.7-33. Délai de grâce sans objet : d'après le code, il ne sert qu'aux pharmacies inscrites avant l'obligation (`backfillLicenseGracePeriod`), et la prod repart vide ; `setCountryLicenseConfig` exige pourtant une valeur entre 1 et 365, à poser au minimum. |
+| D27 | Comptes admin prod : André seul en `super_admin`, plus un admin Ghana nommé ? | **Décidée le 20/12 → §1.** Comptes créés par l'outil L5 (aucun autre créateur après H1) ; adresse de l'admin pays demandée à ce moment, jamais écrite dans le dépôt. |
+| D28 | Frais non entiers | **Tranchée par les faits (v0.2)** : la grille SCS est en cédis entiers. Frais entiers. |
+| D29 | Abonnement pendant le pilote : prix GHS, ou gratuit ? | **Décidée le 20/12 → §1.** Gratuit ; mécanisme : lot G. |
 | D30 | Remise à zéro : Auth entièrement vidé ; instantané sans preuve de restauration ? | Oui pour les deux, vu D17. |
-| D31 | Coursier du pilote : un compte coursier unique pour SCS, opéré à la main par SCS dans l'app jusqu'à l'étape 7, ou attendre l'API ? | Compte unique opéré à la main. Il suppose l'accord de SCS. Ses gains s'accumulent dans son wallet ; le paiement réel de SCS relève des étapes 5 et 6. |
-| D32 | Ouverture en étape 4 : inscription, licence et inventaire sans transactions, ou rien avant l'étape 6 ? | Ouvrir l'inscription et l'inventaire, sans annoncer les échanges. |
-| D33 | Essai gratuit : vérifier les licences juste avant l'étape 6, ou allonger l'essai pour le pilote ? | Vérifier juste avant l'étape 6, sans code. Sinon l'essai de 30 jours s'épuise avant toute transaction possible. |
+| D31 | Coursier du pilote | **Remplacée par D35 (v0.2)** : la proposition SCS ne prévoit pas que SCS utilise l'app (§2.7-37). |
+| D32 | Ouverture en étape 4 : inscription, licence et inventaire sans transactions, ou rien avant l'étape 6 ? | **Décidée le 20/12 → §1.** Option (B), avec préchargement (lot A). |
+| D33 | Essai gratuit : vérifier les licences juste avant l'étape 6, ou allonger l'essai pour le pilote ? | Sans objet après D29 (gratuité) et REQ-4-FREE-01. |
+| D34 | Frais du pilote : (A) un frais par ville, calé sur le montant le plus haut de la grille : achat = une collecte + le dépôt le plus haut ; échange = deux fois ce montant. Aucun code. (B) frais selon la localité de destination : attribut de localité sur la pharmacie, table des dépôts dans `system_config`, calcul à l'acceptation. Code de règlement, revue obligatoire. | **Décidée le 20/12 → §1.** Un frais unique au tarif Madina (variante de l'option A), sous réserve des questions 0 et 1 à SCS. Partage 50/50 inchangé. |
+| D35 | Qui fait avancer la course dans l'app ? (A) un compte coursier « SCS » opéré par un opérateur MedOak, qui reporte les étapes d'après le suivi de SCS ; (B) SCS opère ce compte lui-même, ce que la proposition ne prévoit pas ; (C) attendre l'API (étape 7). | **Décidée le 20/12 → §1.** Option (B), repli (A) si SCS refuse. Donnée d'entrée de L2 : la **réception est confirmée par la pharmacie destinataire** dans l'app, pas par le coursier. Les gains du compte s'accumulent dans son wallet ; le paiement réel de SCS est hebdomadaire et hors app (étapes 5 et 6). |
+| D36 | Pharmacies admises : seulement les localités tarifées (152 sur 205, §2.7-36), ou toute la zone avec chiffrage SCS au cas par cas ? | **Décidée le 20/12 → §1.** Toute la zone Madina au tarif Madina, à faire accepter par SCS (question 1). S'il refuse : la course vers Adenta Frafraha ou Oyibi coûte 10 GH₵ de plus à MedOak, et les sept quartiers non tarifés restent à chiffrer. |
+| D37 | Produits exclus par SCS (chaîne du froid, contrôlés, injectables) : (A) règle opérationnelle : charte signée par les pharmacies du pilote, SCS refuse à la collecte ; (B) filtre serveur (forme galénique, drapeau produit). | (A) pour l'étape 4, (B) après le pilote. Sous (A), un refus à la collecte doit pouvoir s'annuler en rendant fonds et stock : à vérifier dans L2 (REQ-4-SETTLE-05). |
+| D38 | Calendrier : SCS vise un lancement en janvier 2027. Or aucune transaction n'est possible en prod avant l'étape 6 (REQ-4-PILOT-03), donc aucune course SCS. (A) confirmer à SCS une date postérieure à l'étape 6 ; (B) permettre des courses avant l'argent réel, avec des soldes de pilote financés par MedOak (modifie PILOT-03 et SEC-03, à revoir) ; (C) premières courses hors app. | (A) : ne pas s'engager sur une date de janvier tant que les étapes 4 à 6 ne sont pas livrées. La proposition laisse la date exacte ouverte. |
+| D39 | Montants SCS dans le dépôt public : les reproduire dans ce contrat, ou les garder hors dépôt ? | Hors dépôt jusqu'à accord de SCS. La grille est un document commercial adressé à MedOak ; les frais résultants seront visibles des pharmacies dans l'app. Le contenu figé de `system_config` (REQ-4-CONF-03) est alors consigné hors dépôt. |
+| D40 | Rattachement d'une inscription à l'annuaire : (A) **code d'invitation** à usage unique, remis par l'admin pays à la pharmacie recrutée et lié à sa ligne ; inscription sans code refusée au Ghana pendant le pilote ; (B) correspondance sur le numéro de licence saisi. | (A). Avec (B), n'importe qui peut saisir la licence d'une autre pharmacie et prendre sa ligne avant elle ; (A) colle au recrutement discret de D32. |
 
-**Entrées attendues** : prix SCS par écrit (intrazone, aller-retour d'un échange) et accord de SCS pour opérer un compte ; carte numérique des zones si SCS l'a ; liste 2026 du Pharmacy Council ; identité de l'admin Ghana éventuel.
+**Entrées attendues** : grille SCS **reçue le 20/12** (proposition du 02/12/2026, non contraignante) ; réponses de SCS aux questions ci-dessous ; carte numérique des zones si SCS l'a ; liste 2026 du Pharmacy Council ; identité de l'admin Ghana éventuel.
+
+**Questions à poser à SCS** :
+0. Prix d'une course dont le vendeur et l'acheteur sont tous deux dans la zone Madina : 40 GH₵, ou collecte 40 + dépôt 50 = 90 GH₵ comme l'écrit la proposition ?
+1. Acceptez-vous d'appliquer le tarif Madina à toute la zone, y compris Adenta Frafraha, Oyibi et les sept quartiers non listés (Kisseman, Westland, Old Ashongman, Pantang, Abokobi, Ashiyie, Amrahia) ?
+2. Échange physique : deux courses facturées (deux collectes, deux dépôts), ou un aller-retour à prix propre ?
+3. Les « returns » facturés à part couvrent-ils le trajet retour d'un échange, ou seulement le retour d'une livraison infructueuse ?
+4. Montant d'une livraison infructueuse et de l'attente.
+5. Old Ashongman (zone Madina) et Ashongman Estate (zone Lapaz) : confirmer la frontière.
+6. Vos livreurs ou votre dispatch peuvent-ils utiliser l'app pour faire avancer les statuts (D35) ?
+7. La date de lancement peut-elle suivre la mise en production (étape 6) plutôt qu'une date fixe en janvier ?
+8. Montants avec ou sans taxes.
 
 ## 7. Doutes de l'auteur
 
@@ -257,21 +311,24 @@
 - **B3** — La remise à zéro est une procédure humaine en Cloud Shell. Les gardes des scripts (projet, confirmation, empreinte d'inventaire) réduisent l'erreur, sans l'exclure.
 - **B4** — Non vérifié : contenu de la prod ; liste et plateformes des fonctions prod ; Rules et Storage Rules prod ; rôles du compte d'exécution prod ; Identity Platform, applications web et secrets prod ; conditions IAM Firestore par base ; forme d'un compte d'exécution commun aux deux projets ; sort de l'accès public d'un service Cloud Run après un nouveau déploiement ; corps complet du webhook mobile money et de `createCourierUser`.
 - **B5** — `createAdminUser` est public en prod depuis au moins mai. La remise à zéro efface les comptes, mais une trace d'abus doit être cherchée avant (H2), sinon elle disparaît avec les données. Sur staging, un compte indésirable fausserait les recettes et la configuration des villes.
-- **B6** — D25 (A) simplifie le pilote et complique l'étape 7 : passer de « madina » à « accra + zone » touchera pharmacies, coursiers, propositions et livraisons.
+- **B6** — D25 (B) évite une migration à l'étape 7, au prix d'un lot de code de plus (Z) qui ajoute une garde à toutes les transactions. Une pharmacie sans `zoneCode` est refusée partout (échec fermé voulu) : l'inscription et la vérification doivent toujours le poser.
+- **B11** — Le préchargement part d'une liste annuelle. Une pharmacie qui n'est plus « in good standing » peut figurer dans la liste 2024 : charger la liste 2026 si possible, et garder la vérification par l'admin pays (REQ-4-DIR-03).
+- **B12** — Écart de prix (D19) : 40 ou 90 GH₵ pour une course dans la zone. Facturer 40 GH₵ quand SCS facture 90 coûte 50 GH₵ par course à MedOak. Aucun frais n'est figé avant la réponse écrite de SCS.
 - **B7** — Ouvrir l'inscription sans argent (D32) expose les pharmacies à des échecs si elles tentent d'échanger. L'information passe par le recrutement, pas par l'app.
 - **B8** — Entre la remise à zéro et le premier `expand`, l'ancien code et l'ancienne app de mai tournent sur une base vide, avec les anciennes Rules (inconnues). Entre `expand` et `contract`, le nouveau code tourne avec ces mêmes Rules. Tout document créé dans ces fenêtres est vu par REQ-4-SEC-05 avant l'écriture de `system_config` ; il n'est pas empêché.
 - **B9** — Les résiduels A9, A10 et A11 de l'étape 3 sont à réévaluer avant l'étape 6. Ils pèsent déjà sur l'approbation des déploiements prod de l'étape 4 : je propose de les accepter tels quels pour cette étape, sans argent réel.
+- **B10** — La grille SCS vient d'une proposition non contraignante : les montants peuvent changer à la signature. REQ-4-CONF-03 les fige au moment de l'écriture ; une révision de SCS impose une nouvelle écriture relue. Sous D34 (A), le coût réel facturé par SCS reste inférieur ou égal au frais encaissé, sauf localité non tarifée ou frais annexes (infructueux, attente) : un rapprochement hebdomadaire avec le relevé SCS relève de l'étape 5.
 
 ## 8. Ordre d'exécution (après gel)
 
-1. H0 et H2 (André) — reportés par André le 20/12 (D21). H0 prod au plus tard avant le point 4.
+1. H0 et H2 (André) — lancés le 20/12 (D21). H1 (agent) : revue, PR, fusion par André, avant tout cycle staging. H0 prod au plus tard avant le point 4.
 2. Runbook L4p écrit (doc) ; André exécute L4p ; P4 (`preflight` prod en lecture seule, qui donne l'inventaire des Functions), P6 prod, P7, P0b, P0c. André fige `allowedDeletions` prod d'après cet inventaire.
 3. Lot L5 (outils de données) : revue, PR, fusion par André.
 4. Remise à zéro (André, Cloud Shell) : inventaire récursif, liste des chemins figée, DATA-01 points 1-2, instantané, suppression, DATA-01 point 3.
-5. Lots H1, S, L1 (ouverture comprise, REQ-4-OPEN-01), L2, L3, L4 : revue par lot, PR, fusion par André ; `deploy.yml` poussé par André.
+5. Lots S, L1 (ouverture comprise, REQ-4-OPEN-01), L2, L3, L4, Z, A, G : revue par lot, PR, fusion par André ; `deploy.yml` poussé par André.
 6. Cycle staging de 5 phases sur le SHA candidat (P4-7).
 7. Décompte de la prod (REQ-4-SEC-05) ; `preflight`, `expand`, `contract`, `verify` prod (André lance et approuve depuis GitHub Mobile).
-8. DATA-01 point 4, écriture de `system_config`, création des admins (L5), DATA-01 point 5, audits REQ-4-CONF-04.
+8. DATA-01 point 4, écriture de `system_config`, création des admins (L5), chargement de l'annuaire (REQ-4-DIR-01), DATA-01 point 5, audits REQ-4-CONF-04.
 9. REQ-4-SMOKE-01, puis nettoyage des comptes de test.
 10. Mise à jour de `CLAUDE.md`, `STAGING_WORKFLOW.md` §5 et des runbooks ; PR.
 
